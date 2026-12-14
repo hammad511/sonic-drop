@@ -6,25 +6,26 @@ yarn-debug.log*
 pnpm-debug.log*
 
 # Dependencies
-node_modules
+node_modules/
 .pnp
 .pnp.js
 
 # Build outputs
-dist
-dist-ssr
+dist/
+dist-ssr/
 *.local
-.vite
+.vite/
 
 # Environment files
 .env
+.env.*
 .env.local
 .env.*.local
 
 # Editor & IDE directories
 .vscode/*
 !.vscode/extensions.json
-.idea
+.idea/
 .DS_Store
 *.suo
 *.ntvs*
@@ -33,8 +34,8 @@ dist-ssr
 *.sw?
 
 # Test coverage
-coverage
-.vitest
+coverage/
+.vitest/
 
 # TypeScript build cache
 *.tsbuildinfo

@@ -2,9 +2,20 @@
   "name": "sonic-drop",
   "private": false,
   "version": "2.0.0",
-  "description": "Offline, zero-network Acoustic Air-Gap Data Transfer & Protocol Analyzer powered by the Web Audio API.",
-  "type": "module",
+  "description": "Browser-native acoustic data-over-sound studio for air-gapped device-to-device transfer using CP-BFSK, Hamming(7,4) FEC, AES-256-GCM, and X25519 ECDH with 4-Emoji SAS.",
+  "author": "Hammad Ali Tariq & Fahad Abbas",
   "license": "MIT",
+  "keywords": [
+    "acoustic-modem",
+    "bfsk",
+    "web-audio-api",
+    "web-crypto",
+    "x25519",
+    "offline-transfer",
+    "react",
+    "typescript"
+  ],
+  "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
