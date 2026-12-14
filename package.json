@@ -5,6 +5,14 @@
   "description": "Browser-native acoustic data-over-sound studio for air-gapped device-to-device transfer using CP-BFSK, Hamming(7,4) FEC, AES-256-GCM, and X25519 ECDH with 4-Emoji SAS.",
   "author": "Hammad Ali Tariq & Fahad Abbas",
   "license": "MIT",
+  "homepage": "https://sonic-drop-cyan.vercel.app",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hammad511/sonic-drop.git"
+  },
+  "bugs": {
+    "url": "https://github.com/hammad511/sonic-drop/issues"
+  },
   "keywords": [
     "acoustic-modem",
     "bfsk",

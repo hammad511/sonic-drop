@@ -1,4 +1,4 @@
-# 1. SonicDrop
+# SonicDrop
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10B981.svg)](./LICENSE)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.8-3178C6.svg)](https://www.typescriptlang.org/)
@@ -9,7 +9,7 @@
 
 ---
 
-# 2. Problem Statement
+## 2. Problem Statement
 
 Sharing short links, Wi-Fi passwords, OTP recovery keys, or code snippets between nearby devices remains surprisingly fragile and risky when networks are unavailable or untrusted:
 
@@ -20,7 +20,7 @@ Sharing short links, Wi-Fi passwords, OTP recovery keys, or code snippets betwee
 
 ---
 
-# 3. Solution & Key Features
+## 3. Solution & Key Features
 
 SonicDrop transforms any modern web browser into a matte hardware-inspired acoustic transceiver, error-correcting modem, and real-time spectrum analyzer:
 
@@ -43,7 +43,7 @@ SonicDrop transforms any modern web browser into a matte hardware-inspired acous
 
 ---
 
-# 4. Technology Stack
+## 4. Technology Stack
 
 | Layer | Technologies & Implementation |
 | :--- | :--- |
@@ -54,7 +54,7 @@ SonicDrop transforms any modern web browser into a matte hardware-inspired acous
 
 ---
 
-# 5. System Architecture
+## 5. System Architecture
 
 ### Transmit & Receive Signal Pipeline
 
@@ -124,7 +124,7 @@ sonic-drop/
 
 ---
 
-# 6. Setup & Local Testing Instructions
+## 6. Setup & Local Testing Instructions
 
 ### Prerequisites
 - **Node.js** `>= 20.x` and **npm** `>= 10.x`
@@ -166,24 +166,22 @@ No second device or microphone is required to test the full DSP and cryptography
 
 ---
 
-# 7. Live Demo & Screenshots
+## 7. Live Demo & Screenshots
 
 - **Live Demo:** [https://sonic-drop-cyan.vercel.app](https://sonic-drop-cyan.vercel.app)
 
-### Interface Previews
+### Transmit Studio & 16-Column Packet Frame Analyzer
+![SonicDrop Transmit Studio](./docs/screenshots/transmit-studio.png)
 
-> *Add screenshots to `docs/screenshots/` after deployment to render inline previews below.*
+### Live FFT Frequency Spectrum & Scrolling Waterfall Receive View
+![SonicDrop Receive FFT & Waterfall](./docs/screenshots/receive-fft-waterfall.png)
 
-- **Transmit Studio & 16-Column Packet Frame Analyzer:**
-  `![SonicDrop Transmit Studio](./docs/screenshots/transmit-studio.png)`
-- **Live FFT Frequency Spectrum & Scrolling Waterfall Receive View:**
-  `![SonicDrop Receive FFT & Waterfall](./docs/screenshots/receive-fft-waterfall.png)`
-- **Zero-Secret X25519 ECDH & 4-Emoji SAS Verification UI:**
-  `![SonicDrop X25519 4-Emoji SAS Verification](./docs/screenshots/ecdh-sas-verification.png)`
+### Zero-Secret X25519 ECDH, 4-Emoji SAS & Replay Guard Verification
+![SonicDrop X25519 4-Emoji SAS Verification](./docs/screenshots/ecdh-sas-verification.png)
 
 ---
 
-# 8. Team Contributions
+## 8. Team Contributions
 
 | Team Member | Role | Key Contributions |
 | :--- | :--- | :--- |
@@ -192,7 +190,7 @@ No second device or microphone is required to test the full DSP and cryptography
 
 ---
 
-# 9. License
+## 9. License
 
 SonicDrop is open-source software released under the **MIT License**:
 
@@ -202,7 +200,7 @@ See the full license text in [`./LICENSE`](./LICENSE).
 
 ---
 
-# 10. Acknowledgements & Third-Party Licenses
+## 10. Acknowledgements & Third-Party Licenses
 
 SonicDrop relies exclusively on open web standards and permissively licensed open-source tooling verified from `package.json`:
 
@@ -217,7 +215,8 @@ SonicDrop relies exclusively on open web standards and permissively licensed ope
 | **Tailwind CSS** (`tailwindcss`, `@tailwindcss/vite`) | Utility-first styling framework | MIT |
 | **Vitest** (`vitest`) | Unit test runner for DSP & crypto verification | MIT |
 
-### Browser Standards & Inspiration
+### Browser Standards, Cloud Architecture & Inspiration
 - **W3C Web Audio API** & **W3C Web Crypto API** for enabling zero-dependency client-side signal processing and modern elliptic-curve cryptography.
+- **AWS / Kiro Usage:** Not used — SonicDrop is intentionally architected as a 100% client-side, zero-server offline air-gap application with zero cloud dependencies by design.
 - Industrial hardware instrument aesthetics inspired by **Teenage Engineering OP-1 Field**, **Saleae Logic 2**, and **Linear**.
 - Developed with assistance from AI-assisted coding and verification workflows to accelerate prototyping, refactoring, and automated unit test coverage.

@@ -73,7 +73,7 @@ export const SENDER_PRESETS: readonly SenderPreset[] = [
     label: 'Share GitHub Repo',
     badge: 'URL',
     kind: 'url',
-    content: 'https://github.com/sonicdrop/sonicdrop-airgap',
+    content: 'https://github.com/hammad511/sonic-drop',
     requireAck: false,
   },
   {

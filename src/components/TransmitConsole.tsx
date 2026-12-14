@@ -174,7 +174,7 @@ export function TransmitConsole({
   const [sessionMode, setSessionMode] = useState<SessionMode>('broadcast');
   const [payloadKind, setPayloadKind] = useState<PayloadKind>('url');
   const [textInput, setTextInput] = useState(
-    'https://github.com/sonicdrop/sonicdrop-airgap'
+    'https://github.com/hammad511/sonic-drop'
   );
 
   // Structured Wi-Fi helper state
