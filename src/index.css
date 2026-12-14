@@ -1,0 +1,85 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-display: "Inter", ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #0A0B0D;
+    color: #F3F4F6;
+    font-family: var(--font-sans);
+  }
+
+  .font-mono {
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Precision instrument scrollbars */
+  ::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: #0A0B0D;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    background: #23262E;
+    border-radius: 3px;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: #363B47;
+  }
+}
+
+/* Matte studio surface & recessed terminal utilities */
+.hw-panel {
+  background-color: #111215;
+  border: 1px solid #23262E;
+}
+
+.hw-elevated {
+  background-color: #17191E;
+  border: 1px solid #23262E;
+}
+
+.hw-recessed {
+  background-color: #08090B;
+  border: 1px solid #23262E;
+}
+
+/* Tactile range slider */
+input[type="range"].hw-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: #17191E;
+  border: 1px solid #23262E;
+  height: 4px;
+  border-radius: 2px;
+}
+
+input[type="range"].hw-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 16px;
+  border-radius: 2px;
+  background: #FF5500;
+  border: 1px solid #0A0B0D;
+  cursor: pointer;
+}
+
+input[type="range"].hw-slider::-moz-range-thumb {
+  width: 12px;
+  height: 16px;
+  border-radius: 2px;
+  background: #FF5500;
+  border: 1px solid #0A0B0D;
+  cursor: pointer;
+}
