@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   ChevronDown,
+  KeyRound,
   Lock,
   Radio,
   Repeat,
@@ -10,6 +11,7 @@ import {
   Square,
   Volume2,
 } from 'lucide-react';
+import type { EcdhController } from '../App';
 import {
   CARRIER_BANDS,
   PROTOCOL_CONSTANTS,
@@ -19,6 +21,10 @@ import {
   type SymbolSpeedId,
 } from '../audio/config';
 import {
+  buildEcdhDataFlagsByte,
+  encodeEcdhDataFrame,
+  encodeEcdhInitFrame,
+  encodeEcdhReplyFrame,
   encodeFrame,
   formatBinary,
   type EncodedFrame,
@@ -32,6 +38,7 @@ import {
   transmitFrame,
   type TransmitProgress,
 } from '../audio/transmitter';
+import { ECDH_CONSTANTS } from '../crypto/ecdhSession';
 import { CRYPTO_OVERHEAD_BYTES, encryptPayload } from '../utils/crypto';
 import {
   buildWifiString,
@@ -39,12 +46,16 @@ import {
   SENDER_PRESETS,
   type SenderPreset,
 } from '../utils/payloadParser';
+import { EcdhHandshakePanel } from './EcdhHandshakePanel';
 
 interface TransmitConsoleProps {
   band: CarrierBandId;
   speed: SymbolSpeedId;
   onTransmitStateChange: (active: boolean) => void;
+  ecdh: EcdhController;
 }
+
+type SessionMode = 'broadcast' | 'e2ee';
 
 const PAYLOAD_TYPES: readonly { id: PayloadKind; label: string }[] = [
   { id: 'text', label: 'Text' },
@@ -69,21 +80,68 @@ function getByteMetadata(
 ): InspectedByte {
   const payloadEnd = 3 + frame.lengthByte;
   const fecEnd = payloadEnd + frame.fecParityBytes.length;
+  const pktType = frame.flags.packetType;
 
   if (offset === 0) {
     return { offset, value, field: 'SYNC PREAMBLE', category: 'preamble' };
   }
   if (offset === 1) {
-    return { offset, value, field: 'CONTROL FLAGS', category: 'flags' };
+    return {
+      offset,
+      value,
+      field: `CONTROL FLAGS (${pktType.toUpperCase()})`,
+      category: 'flags',
+    };
   }
   if (offset === 2) {
     return { offset, value, field: 'PAYLOAD LENGTH', category: 'length' };
   }
   if (offset < payloadEnd) {
+    const rel = offset - 3;
+    if (pktType === 'ecdh_init' || pktType === 'ecdh_reply') {
+      if (rel < 32) {
+        return {
+          offset,
+          value,
+          field: `X25519 PUBKEY [${rel}]`,
+          category: 'data',
+        };
+      }
+      return {
+        offset,
+        value,
+        field: `SESSION ID [${rel - 32}]`,
+        category: 'data',
+      };
+    }
+    if (pktType === 'ecdh_data') {
+      if (rel < 4) {
+        return {
+          offset,
+          value,
+          field: `MSG COUNTER [${rel}]`,
+          category: 'data',
+        };
+      }
+      if (rel < 16) {
+        return {
+          offset,
+          value,
+          field: `AES-GCM IV [${rel - 4}]`,
+          category: 'data',
+        };
+      }
+      return {
+        offset,
+        value,
+        field: `AES-256-GCM CT+TAG [${rel - 16}]`,
+        category: 'data',
+      };
+    }
     return {
       offset,
       value,
-      field: `PAYLOAD DATA [${offset - 3}]`,
+      field: `PAYLOAD DATA [${rel}]`,
       category: 'data',
     };
   }
@@ -111,7 +169,9 @@ export function TransmitConsole({
   band,
   speed,
   onTransmitStateChange,
+  ecdh,
 }: TransmitConsoleProps) {
+  const [sessionMode, setSessionMode] = useState<SessionMode>('broadcast');
   const [payloadKind, setPayloadKind] = useState<PayloadKind>('url');
   const [textInput, setTextInput] = useState(
     'https://github.com/sonicdrop/sonicdrop-airgap'
@@ -164,7 +224,7 @@ export function TransmitConsole({
     return () => document.removeEventListener('mousedown', handleOutside);
   }, []);
 
-  // Build live frame preview before transmission
+  // Build live frame preview before transmission (for both Broadcast and 1-to-1 E2EE)
   useEffect(() => {
     let cancelled = false;
     const rawBytes = new TextEncoder().encode(activePayloadString);
@@ -172,6 +232,60 @@ export function TransmitConsole({
     const buildPreview = async () => {
       try {
         setPreviewError(null);
+
+        if (sessionMode === 'e2ee') {
+          const activeSession = ecdh.sessionRef.current;
+          const snap = ecdh.snapshot;
+
+          // If handshake is active but not yet verified, preview the actual ECDH_INIT or ECDH_REPLY frame
+          if (
+            activeSession &&
+            snap &&
+            (snap.status === 'AWAITING_PEER' || snap.status === 'SAS_PENDING')
+          ) {
+            const frame =
+              snap.role === 'initiator'
+                ? encodeEcdhInitFrame(
+                    activeSession.getOwnPublicKeyRaw(),
+                    activeSession.getSessionId()
+                  )
+                : encodeEcdhReplyFrame(
+                    activeSession.getOwnPublicKeyRaw(),
+                    activeSession.getSessionId()
+                  );
+            if (!cancelled) setPreviewFrame(frame);
+            return;
+          }
+
+          if (rawBytes.length === 0) {
+            if (!cancelled) setPreviewFrame(null);
+            return;
+          }
+
+          // Structural ECDH_DATA preview without mutating replay sendCounter
+          const estLen = rawBytes.length + ECDH_CONSTANTS.DATA_OVERHEAD_BYTES;
+          if (estLen > PROTOCOL_CONSTANTS.MAX_PAYLOAD_BYTES) {
+            if (!cancelled) {
+              setPreviewFrame(null);
+              setPreviewError(
+                `E2EE payload (${estLen} B incl. 32 B X25519/GCM overhead) exceeds 255-byte limit.`
+              );
+            }
+            return;
+          }
+
+          const nextCounter = (snap?.sendCounter ?? 0) + 1;
+          const previewIv = new Uint8Array(12);
+          const previewCt = new Uint8Array(rawBytes.length + 16);
+          const frame = encodeEcdhDataFrame(nextCounter, previewIv, previewCt, {
+            ackRequest: requireAck,
+            payloadKind,
+          });
+          if (!cancelled) setPreviewFrame(frame);
+          return;
+        }
+
+        // Default Broadcast / PIN Mode
         if (rawBytes.length === 0) {
           setPreviewFrame(null);
           return;
@@ -226,7 +340,17 @@ export function TransmitConsole({
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activePayloadString, enableEncryption, pin, requireAck, repeatLoop, payloadKind]);
+  }, [
+    activePayloadString,
+    enableEncryption,
+    pin,
+    requireAck,
+    repeatLoop,
+    payloadKind,
+    sessionMode,
+    ecdh.snapshot,
+    ecdh.sessionRef,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -253,8 +377,10 @@ export function TransmitConsole({
       setTextInput(preset.content);
     }
 
-    setEnableEncryption(Boolean(preset.enableEncryption));
-    setPin(preset.defaultPin ?? '');
+    if (sessionMode === 'broadcast') {
+      setEnableEncryption(Boolean(preset.enableEncryption));
+      setPin(preset.defaultPin ?? '');
+    }
     setRequireAck(Boolean(preset.requireAck));
     if (preset.requireAck) setRepeatLoop(false);
     setSampleMenuOpen(false);
@@ -286,6 +412,74 @@ export function TransmitConsole({
       setTxError('Enter a payload before transmitting.');
       return;
     }
+
+    if (sessionMode === 'e2ee') {
+      const activeSession = ecdh.sessionRef.current;
+      if (!activeSession || activeSession.getStatus() !== 'VERIFIED') {
+        setTxError(
+          'Complete Step 1 (Key Exchange) and Step 2 (Confirm 4-Emoji SAS Match) before transmitting E2EE messages.'
+        );
+        return;
+      }
+
+      const controller = new AbortController();
+      abortRef.current = controller;
+      setIsTransmitting(true);
+      onTransmitStateChange(true);
+      setProgress(null);
+
+      try {
+        const rawBytes = new TextEncoder().encode(activePayloadString);
+        const flagsByte = buildEcdhDataFlagsByte({
+          ackRequest: requireAck,
+          payloadKind,
+        });
+        const sealed = await activeSession.encryptMessage(rawBytes, flagsByte);
+        ecdh.syncSnapshot();
+
+        const frame = encodeEcdhDataFrame(
+          sealed.messageCounter,
+          sealed.iv,
+          sealed.ciphertext,
+          { ackRequest: requireAck, payloadKind }
+        );
+        setPreviewFrame(frame);
+
+        if (requireAck) {
+          await transmitWithAckHandshake(
+            frame,
+            {
+              band,
+              speed,
+              volume,
+              signal: controller.signal,
+              onProgress: (p) => setProgress(p),
+            },
+            (status) => setHandshakeStatus(status)
+          );
+        } else {
+          await transmitFrame(frame, {
+            band,
+            speed,
+            volume,
+            repeatLoop: false,
+            signal: controller.signal,
+            onProgress: (p) => setProgress(p),
+          });
+        }
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setTxError(err instanceof Error ? err.message : 'E2EE transmission failed.');
+        }
+      } finally {
+        setIsTransmitting(false);
+        onTransmitStateChange(false);
+        abortRef.current = null;
+      }
+      return;
+    }
+
+    // Standard Broadcast / AES-256 PIN Mode
     if (enableEncryption && !pin.trim()) {
       setTxError('Enter a PIN or passphrase to encrypt this payload.');
       return;
@@ -366,7 +560,6 @@ export function TransmitConsole({
     );
   }, [previewFrame, hoveredOffset]);
 
-  // Chunk bytes into 16-column rows for Saleae / Wireshark-style matrix
   const byteRows = useMemo(() => {
     if (!previewFrame) return [];
     const rows: { baseOffset: number; bytes: number[] }[] = [];
@@ -380,12 +573,76 @@ export function TransmitConsole({
   }, [previewFrame]);
 
   const totalBytes = previewFrame?.bytes.length ?? 0;
+  const e2eeVerified = ecdh.snapshot?.status === 'VERIFIED';
+  const canBroadcast =
+    sessionMode === 'e2ee'
+      ? e2eeVerified && Boolean(previewFrame) && !previewError
+      : Boolean(previewFrame) && !previewError;
 
   return (
     <div className="grid flex-1 grid-cols-1 border-b border-[#23262E] lg:grid-cols-12">
       {/* LEFT PANE: Tactile Transmit Console */}
       <div className="flex flex-col justify-between border-b border-[#23262E] bg-[#111215] p-4 sm:p-5 lg:col-span-6 lg:border-r lg:border-b-0">
         <div className="space-y-4">
+          {/* Mode Selector: Broadcast/PIN vs 1-to-1 E2EE Session (X25519) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#23262E] pb-3">
+            <div
+              className="flex items-center rounded-[6px] border border-[#23262E] bg-[#0A0B0D] p-0.5"
+              role="radiogroup"
+              aria-label="Transmission security mode"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sessionMode === 'broadcast'}
+                onClick={() => setSessionMode('broadcast')}
+                className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                  sessionMode === 'broadcast'
+                    ? 'bg-[#17191E] text-[#F3F4F6] ring-1 ring-[#363B47]'
+                    : 'text-[#7C8290] hover:text-[#F3F4F6]'
+                }`}
+              >
+                <Radio className="h-3 w-3" />
+                Broadcast / PIN
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={sessionMode === 'e2ee'}
+                onClick={() => setSessionMode('e2ee')}
+                className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
+                  sessionMode === 'e2ee'
+                    ? 'bg-[#FF5500] text-[#0A0B0D]'
+                    : 'text-[#7C8290] hover:text-[#F3F4F6]'
+                }`}
+              >
+                <KeyRound className="h-3 w-3" />
+                1-to-1 E2EE (X25519)
+              </button>
+            </div>
+
+            <span className="font-mono text-[10px] text-[#7C8290]">
+              {sessionMode === 'e2ee'
+                ? 'ZERO-SECRET ECDH + 4-EMOJI SAS'
+                : '1-TO-MANY PUBLIC / PIN MODE'}
+            </span>
+          </div>
+
+          {/* 1-to-1 E2EE Handshake Stepper Panel */}
+          {sessionMode === 'e2ee' && (
+            <EcdhHandshakePanel
+              snapshot={ecdh.snapshot}
+              statusMessage={ecdh.statusMessage}
+              busy={ecdh.busy}
+              listeningForReply={ecdh.listeningForReply}
+              onStartHandshake={() => void ecdh.startHandshake()}
+              onRebroadcastHandshake={() => void ecdh.rebroadcastHandshake()}
+              onConfirmSas={ecdh.confirmSas}
+              onAbortMitm={ecdh.abortMitm}
+              onDestroySession={ecdh.destroySession}
+            />
+          )}
+
           {/* Merged Single Segmented Bar + Insert Sample Dropdown */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div
@@ -497,7 +754,7 @@ export function TransmitConsole({
           ) : (
             <div className="hw-recessed rounded-[6px] p-3">
               <textarea
-                rows={5}
+                rows={4}
                 value={textInput}
                 onChange={(e) => setTextInput(e.target.value)}
                 placeholder={
@@ -505,14 +762,14 @@ export function TransmitConsole({
                     ? 'https://example.com/resource'
                     : payloadKind === 'code'
                       ? 'const snr = (s, n) => +(s - n).toFixed(1);'
-                      : 'Enter text, OTP token, or vCard payload...'
+                      : 'Enter text, OTP token, or secret message...'
                 }
                 className="w-full resize-none bg-transparent font-mono text-xs leading-relaxed text-[#F3F4F6] placeholder-[#525866] focus:outline-none"
               />
             </div>
           )}
 
-          {/* Crisp Telemetry & Encoding Strip (Fixed Negative Compression Display) */}
+          {/* Crisp Telemetry & Encoding Strip */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-y border-[#23262E] py-2 font-mono text-[11px] text-[#7C8290]">
             <div className="flex flex-wrap items-center gap-3">
               <span>
@@ -523,7 +780,11 @@ export function TransmitConsole({
               </span>
               <span>
                 Encoding:{' '}
-                {previewFrame && previewFrame.compressionSavedBytes > 0 ? (
+                {sessionMode === 'e2ee' ? (
+                  <strong className="text-[#F3F4F6]">
+                    {previewFrame?.flags.packetType.toUpperCase() ?? 'ECDH_DATA'} (AEAD)
+                  </strong>
+                ) : previewFrame && previewFrame.compressionSavedBytes > 0 ? (
                   <strong className="text-[#F3F4F6]">
                     LZ ({previewFrame.compressionSavedBytes} B saved)
                   </strong>
@@ -541,80 +802,102 @@ export function TransmitConsole({
           </div>
 
           {/* Inline Hardware Toggles */}
-          <div className="space-y-2.5">
-            <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <button
-                type="button"
-                onClick={() => setEnableEncryption((e) => !e)}
-                className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
-                  enableEncryption
-                    ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
-                    : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
-                }`}
-              >
-                <span className="flex items-center gap-1.5">
-                  <Lock className="h-3.5 w-3.5" />
-                  AES-256 PIN Lock
-                </span>
-                <span className="font-mono text-[10px]">
-                  {enableEncryption ? 'ON' : 'OFF'}
-                </span>
-              </button>
+          {sessionMode === 'broadcast' ? (
+            <div className="space-y-2.5">
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => setEnableEncryption((e) => !e)}
+                  className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
+                    enableEncryption
+                      ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
+                      : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Lock className="h-3.5 w-3.5" />
+                    AES-256 PIN Lock
+                  </span>
+                  <span className="font-mono text-[10px]">
+                    {enableEncryption ? 'ON' : 'OFF'}
+                  </span>
+                </button>
 
+                <button
+                  type="button"
+                  onClick={handleToggleAck}
+                  className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
+                    requireAck
+                      ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
+                      : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Radio className="h-3.5 w-3.5" />
+                    Require ACK
+                  </span>
+                  <span className="font-mono text-[10px]">
+                    {requireAck ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleToggleRepeat}
+                  className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
+                    repeatLoop
+                      ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
+                      : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5">
+                    <Repeat className="h-3.5 w-3.5" />
+                    Loop Broadcast
+                  </span>
+                  <span className="font-mono text-[10px]">
+                    {repeatLoop ? 'ON' : 'OFF'}
+                  </span>
+                </button>
+              </div>
+
+              {enableEncryption && (
+                <div className="hw-recessed flex items-center gap-2 rounded-[6px] px-3 py-2">
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[#FF5500]" />
+                  <input
+                    type="password"
+                    value={pin}
+                    onChange={(e) => setPin(e.target.value)}
+                    placeholder="Enter shared AES-GCM-256 PIN or passphrase..."
+                    className="w-full bg-transparent font-mono text-xs text-[#F3F4F6] placeholder-[#525866] focus:outline-none"
+                  />
+                  <span className="shrink-0 font-mono text-[10px] text-[#7C8290]">
+                    +36 B
+                  </span>
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <button
                 type="button"
-                onClick={handleToggleAck}
-                className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
+                onClick={() => setRequireAck((a) => !a)}
+                className={`flex items-center gap-2 rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
                   requireAck
                     ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
                     : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
                 }`}
               >
-                <span className="flex items-center gap-1.5">
-                  <Radio className="h-3.5 w-3.5" />
-                  Require ACK
-                </span>
+                <Radio className="h-3.5 w-3.5" />
+                <span>Require Acoustic ACK</span>
                 <span className="font-mono text-[10px]">
                   {requireAck ? 'ON' : 'OFF'}
                 </span>
               </button>
-
-              <button
-                type="button"
-                onClick={handleToggleRepeat}
-                className={`flex items-center justify-between rounded-[6px] border px-3 py-2 text-xs font-medium transition-colors ${
-                  repeatLoop
-                    ? 'border-[#FF5500] bg-[#FF5500]/10 text-[#F3F4F6]'
-                    : 'border-[#23262E] bg-[#17191E] text-[#7C8290] hover:text-[#F3F4F6]'
-                }`}
-              >
-                <span className="flex items-center gap-1.5">
-                  <Repeat className="h-3.5 w-3.5" />
-                  Loop Broadcast
-                </span>
-                <span className="font-mono text-[10px]">
-                  {repeatLoop ? 'ON' : 'OFF'}
-                </span>
-              </button>
+              <span className="font-mono text-[10px] text-[#7C8290]">
+                AAD = SID || CTR || FLG · +32 B OVERHEAD
+              </span>
             </div>
-
-            {/* Expandable AES-256 PIN Input */}
-            {enableEncryption && (
-              <div className="hw-recessed flex items-center gap-2 rounded-[6px] px-3 py-2">
-                <Lock className="h-3.5 w-3.5 shrink-0 text-[#FF5500]" />
-                <input
-                  type="password"
-                  value={pin}
-                  onChange={(e) => setPin(e.target.value)}
-                  placeholder="Enter shared AES-GCM-256 PIN or passphrase..."
-                  className="w-full bg-transparent font-mono text-xs text-[#F3F4F6] placeholder-[#525866] focus:outline-none"
-                />
-                <span className="shrink-0 font-mono text-[10px] text-[#7C8290]">
-                  +36 B
-                </span>
-              </div>
-            )}
-          </div>
+          )}
         </div>
 
         {/* Bottom Hardware Output & Primary Signal Orange Trigger */}
@@ -664,12 +947,20 @@ export function TransmitConsole({
             <button
               type="button"
               onClick={handleTransmit}
-              disabled={!previewFrame || Boolean(previewError)}
+              disabled={!canBroadcast}
               className="flex w-full items-center justify-between rounded-[6px] bg-[#FF5500] px-4 py-3 font-mono text-xs font-bold tracking-wider text-[#0A0B0D] transition-colors hover:bg-[#FF6A1A] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <span className="flex items-center gap-2">
-                <Send className="h-3.5 w-3.5" />
-                BROADCAST ACOUSTIC PACKET
+                {sessionMode === 'e2ee' ? (
+                  <Lock className="h-3.5 w-3.5" />
+                ) : (
+                  <Send className="h-3.5 w-3.5" />
+                )}
+                {sessionMode === 'e2ee'
+                  ? e2eeVerified
+                    ? `SEND E2EE PACKET (MSG #${(ecdh.snapshot?.sendCounter ?? 0) + 1})`
+                    : 'VERIFY 4-EMOJI SAS TO UNLOCK E2EE SEND'
+                  : 'BROADCAST ACOUSTIC PACKET'}
               </span>
               <span>~{estDurationSec}s</span>
             </button>
@@ -711,7 +1002,7 @@ export function TransmitConsole({
       {/* RIGHT PANE: Saleae Logic / Wireshark-style Packet Frame Inspector */}
       <div className="flex flex-col justify-between bg-[#0A0B0D] p-4 sm:p-5 lg:col-span-6">
         <div className="space-y-4">
-          <div className="flex items-center justify-between border-b border-[#23262E] pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#23262E] pb-3">
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F3F4F6]">
                 Packet Frame Analyzer
@@ -720,9 +1011,14 @@ export function TransmitConsole({
                 Hover any byte to inspect offset, field role, hex, and 8-bit binary
               </p>
             </div>
-            <span className="font-mono text-[11px] text-[#7C8290]">
-              {totalBytes} BYTES TOTAL
-            </span>
+            <div className="flex items-center gap-2 font-mono text-[11px]">
+              {previewFrame && (
+                <span className="rounded-[4px] border border-[#23262E] bg-[#17191E] px-2 py-0.5 text-[10px] font-semibold text-[#FF5500]">
+                  {previewFrame.flags.packetType.toUpperCase()}
+                </span>
+              )}
+              <span className="text-[#7C8290]">{totalBytes} BYTES</span>
+            </div>
           </div>
 
           {previewFrame ? (
@@ -758,7 +1054,12 @@ export function TransmitConsole({
                     }}
                     title={`Payload Data (${previewFrame.lengthByte}B)`}
                   >
-                    DATA · {previewFrame.lengthByte}B
+                    {previewFrame.flags.packetType === 'ecdh_init' ||
+                    previewFrame.flags.packetType === 'ecdh_reply'
+                      ? 'PUBKEY+SID · 36B'
+                      : previewFrame.flags.packetType === 'ecdh_data'
+                        ? `CTR+IV+CT · ${previewFrame.lengthByte}B`
+                        : `DATA · ${previewFrame.lengthByte}B`}
                   </div>
                   <div
                     className="flex items-center justify-center border-r border-[#0A0B0D] bg-[#121419] px-2 text-[#7C8290]"
@@ -791,7 +1092,9 @@ export function TransmitConsole({
                   </div>
                 </div>
                 <div className="hw-recessed rounded-[5px] px-3 py-2">
-                  <div className="text-[10px] text-[#7C8290]">FLAGS</div>
+                  <div className="text-[10px] text-[#7C8290]">
+                    FLAGS ({previewFrame.flags.packetType.toUpperCase()})
+                  </div>
                   <div className="mt-0.5 text-sm font-semibold text-[#F3F4F6]">
                     0x{previewFrame.flagsByte.toString(16).toUpperCase().padStart(2, '0')}
                   </div>
@@ -806,7 +1109,6 @@ export function TransmitConsole({
 
               {/* Contiguous 16-Column Wireshark / Saleae Byte Matrix */}
               <div className="hw-recessed overflow-x-auto rounded-[6px] p-3 font-mono text-xs">
-                {/* Column Header */}
                 <div className="mb-1.5 flex items-center border-b border-[#23262E] pb-1.5 text-[10px] text-[#525866]">
                   <span className="w-12 shrink-0">OFFSET</span>
                   <div className="grid flex-1 grid-cols-16 gap-x-1 text-center">
@@ -818,7 +1120,6 @@ export function TransmitConsole({
                   </div>
                 </div>
 
-                {/* Data Rows */}
                 <div className="max-h-[290px] space-y-1 overflow-y-auto">
                   {byteRows.map((row) => (
                     <div key={row.baseOffset} className="flex items-center">

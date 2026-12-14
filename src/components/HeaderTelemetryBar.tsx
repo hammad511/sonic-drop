@@ -57,7 +57,7 @@ export function HeaderTelemetryBar({
                 SONICDROP
               </span>
               <span className="font-mono text-[10px] font-medium text-[#7C8290]">
-                v1.0
+                v2.0.0
               </span>
             </div>
           </div>

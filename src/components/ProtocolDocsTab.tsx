@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   BookOpen,
   Cpu,
+  KeyRound,
   Lock,
   Radio,
   ShieldCheck,
@@ -36,14 +37,15 @@ const FRAME_SEGMENTS: readonly FrameSegmentSpec[] = [
     id: 'flags',
     name: 'Control Flags',
     size: '1 Byte (8 bits)',
-    bitLayout: '[7..6: rsv][5..3: Kind][2: ACK][1: LZ][0: AES]',
+    bitLayout: '[7..6: PktType][5..3: Kind][2: ACK][1: LZ][0: AES]',
     summary:
-      'Bitfield signaling AES-GCM-256 encryption, LZ/dictionary compression, ACK handshake request, and smart payload kind.',
+      'Bitfield encoding v2.0.0 packet type (STANDARD / ECDH_INIT / ECDH_REPLY / ECDH_DATA), encryption, LZ compression, ACK request, and payload kind.',
     details: [
-      'Bit 0 (0x01): Payload is encrypted via PBKDF2 + AES-GCM-256.',
-      'Bit 1 (0x02): Payload uses lightweight dictionary + LZ77 compression.',
-      'Bit 2 (0x04): Receiver should emit a 19.2 -> 19.6 kHz acoustic ACK chirp on valid CRC-8.',
-      'Bits 3–5 (0x38): Payload type hint (0=Text, 1=URL, 2=Wi-Fi, 3=Code, 4=Contact).',
+      'Bits 7–6 (0xC0): Packet Type — 00=STANDARD, 01=ECDH_INIT, 10=ECDH_REPLY, 11=ECDH_DATA.',
+      'Bits 5–3 (0x38): Payload type hint (0=Text, 1=URL, 2=Wi-Fi, 3=Code, 4=Contact).',
+      'Bit 2 (0x04): Receiver emits a 19.2 -> 19.6 kHz acoustic ACK chirp on valid CRC-8.',
+      'Bit 1 (0x02): Payload uses lightweight dictionary + LZ77 compression (standard frames only).',
+      'Bit 0 (0x01): Payload is encrypted (AES-256-GCM via PIN or X25519 ECDH session key).',
     ],
   },
   {
@@ -54,7 +56,8 @@ const FRAME_SEGMENTS: readonly FrameSegmentSpec[] = [
     summary:
       'Declares the exact wire payload byte count N so the receiver knows precisely when FEC and CRC-8 arrive.',
     details: [
-      'Allows dynamic frame lengths from 4 bytes up to 514 bytes total (255B payload + 255B FEC + 4B overhead).',
+      'ECDH_INIT and ECDH_REPLY frames always carry exactly 36 bytes (32B X25519 pubkey + 4B sessionId).',
+      'ECDH_DATA frames carry 4B counter + 12B IV + AES-256-GCM ciphertext + 16B auth tag (32B overhead).',
       'Protected by the trailing CRC-8 checksum to catch length-byte bit errors immediately.',
     ],
   },
@@ -62,12 +65,13 @@ const FRAME_SEGMENTS: readonly FrameSegmentSpec[] = [
     id: 'payload',
     name: 'Payload Bytes',
     size: 'N Bytes',
-    bitLayout: '[Compressed UTF-8] or [8B Salt + 12B IV + Ciphertext + 16B Tag]',
+    bitLayout: 'STANDARD | [32B PubKey + 4B SID] | [4B Ctr + 12B IV + CT+Tag]',
     summary:
-      'Carries either LZ-compressed UTF-8 text or zero-knowledge AES-GCM-256 ciphertext.',
+      'Carries standard UTF-8/PIN data, ephemeral X25519 handshake keys, or replay-protected AES-256-GCM session messages.',
     details: [
-      'Dictionary compression shrinks common prefixes like https://github.com/ and WIFI:S:...;T:WPA;P: by up to 40%.',
-      'Compression is automatically skipped if it does not strictly reduce byte length or when AES encryption is active.',
+      'ECDH_INIT (0x40) / ECDH_REPLY (0x80): 32-byte raw X25519 public key followed by 4-byte random sessionId.',
+      'ECDH_DATA (0xC0): 4-byte big-endian messageCounter + 12-byte random IV + AES-256-GCM ciphertext & 16-byte tag.',
+      'AES-GCM AAD binds sessionId (4B) || messageCounter (4B) || FLG byte (1B) against header tampering or cross-session replay.',
     ],
   },
   {
@@ -78,9 +82,9 @@ const FRAME_SEGMENTS: readonly FrameSegmentSpec[] = [
     summary:
       'Systematic extended Hamming(7,4) + SECDED parity nibbles enabling automatic single-bit error correction per 4-bit nibble.',
     details: [
+      'Protects all STANDARD, ECDH_INIT, ECDH_REPLY, and ECDH_DATA frames identically.',
       'p1 = d1 ⊕ d2 ⊕ d4 · p2 = d1 ⊕ d3 ⊕ d4 · p3 = d2 ⊕ d3 ⊕ d4 · p0 = overall even parity.',
-      'Computes 3-bit syndrome S = (s3 s2 s1)₂ to pinpoint and flip back any single corrupted data or parity bit.',
-      'Can repair up to 2 corrupted bits per payload byte (1 in high nibble + 1 in low nibble) with zero retransmission.',
+      'Repairs up to 2 corrupted bits per payload byte (1 in high nibble + 1 in low nibble) with zero retransmission.',
     ],
   },
   {
@@ -92,13 +96,13 @@ const FRAME_SEGMENTS: readonly FrameSegmentSpec[] = [
       'Final integrity gate verified AFTER Hamming FEC repair over [Flags, Length, RepairedPayload].',
     details: [
       'Detects burst errors, header flips, or double-bit nibble collisions that exceed Hamming(7,4) recovery capacity.',
-      'Prevents corrupted characters or malformed URLs from ever appearing as verified payloads.',
+      'Prevents corrupted public keys or malformed frames from entering X25519 derivation or display.',
     ],
   },
 ];
 
 export function ProtocolDocsTab() {
-  const [selectedId, setSelectedId] = useState<string>('preamble');
+  const [selectedId, setSelectedId] = useState<string>('flags');
   const activeSegment =
     FRAME_SEGMENTS.find((s) => s.id === selectedId) ?? FRAME_SEGMENTS[0];
 
@@ -111,15 +115,15 @@ export function ProtocolDocsTab() {
             <BookOpen className="h-4 w-4 text-[#FF5500]" />
             <div>
               <h2 className="text-xs font-semibold uppercase tracking-wider text-[#F3F4F6]">
-                Interactive Acoustic FSK Packet Frame Specification
+                Interactive Acoustic FSK Packet Frame Specification (v2.0.0)
               </h2>
               <p className="font-mono text-[11px] text-[#7C8290]">
-                Click any frame field below to inspect its bit layout, math, and error-resilience role
+                Click any frame field below to inspect its bit layout, X25519 framing, and error-resilience role
               </p>
             </div>
           </div>
-          <span className="rounded-[4px] border border-[#23262E] bg-[#17191E] px-2.5 py-1 font-mono text-[10px] text-[#7C8290]">
-            OPEN SPECIFICATION · MIT
+          <span className="rounded-[4px] border border-[#23262E] bg-[#17191E] px-2.5 py-1 font-mono text-[10px] text-[#FF5500]">
+            SPEC v2.0.0 · MIT
           </span>
         </div>
 
@@ -183,6 +187,54 @@ export function ProtocolDocsTab() {
         </div>
       </div>
 
+      {/* v2.0.0 Zero-Secret X25519 ECDH + 4-Emoji SAS Specification */}
+      <div className="border-b border-[#23262E] bg-[#0A0B0D] p-4 sm:p-5">
+        <div className="mb-3 flex items-center gap-2">
+          <KeyRound className="h-4 w-4 text-[#FF5500]" />
+          <h3 className="text-xs font-semibold uppercase tracking-wider text-[#F3F4F6]">
+            v2.0.0 Zero-Secret 1-to-1 E2EE Protocol (X25519 + HKDF-SHA256 + 4-Emoji SAS)
+          </h3>
+        </div>
+
+        <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+          <div className="hw-recessed space-y-2 rounded-[5px] p-3.5 font-mono text-[11px]">
+            <div className="font-semibold text-[#FF5500]">
+              1. EPHEMERAL X25519 HANDSHAKE
+            </div>
+            <p className="font-sans text-xs text-[#7C8290]">
+              Both peers generate RAM-only X25519 keypairs (32B raw public keys, never persisted to storage) and exchange <code className="text-[#F3F4F6]">ECDH_INIT</code> / <code className="text-[#F3F4F6]">ECDH_REPLY</code> frames over sound.
+            </p>
+            <div className="rounded-[4px] border border-[#23262E] bg-[#111215] p-2 text-[10px] text-[#F3F4F6]">
+              K_aes = HKDF-SHA256(X25519(priv, peerPub), salt=sessionId, info=&quot;SonicDrop-v2-X25519-AES256GCM&quot;)
+            </div>
+          </div>
+
+          <div className="hw-recessed space-y-2 rounded-[5px] p-3.5 font-mono text-[11px]">
+            <div className="font-semibold text-[#FF5500]">
+              2. 4-EMOJI SAS ANTI-MITM CHECK
+            </div>
+            <p className="font-sans text-xs text-[#7C8290]">
+              Both devices compute the canonical digest <code className="text-[#F3F4F6]">SHA-256(initiatorPub32 || responderPub32)</code> and map the first 4 bytes into 64 distinct emojis (24 bits of out-of-band verification).
+            </p>
+            <div className="rounded-[4px] border border-[#23262E] bg-[#111215] p-2 text-[10px] text-[#F3F4F6]">
+              SAS[0..3] = TABLE[digest[i] &amp; 0x3F] · e.g. 🦊 Fox · 🚀 Rocket · ⚓ Anchor · 🌵 Cactus
+            </div>
+          </div>
+
+          <div className="hw-recessed space-y-2 rounded-[5px] p-3.5 font-mono text-[11px]">
+            <div className="font-semibold text-[#10B981]">
+              3. AES-256-GCM + REPLAY GUARD
+            </div>
+            <p className="font-sans text-xs text-[#7C8290]">
+              Each <code className="text-[#F3F4F6]">ECDH_DATA</code> frame uses a fresh 12B IV, monotonic 32-bit counter, and 9-byte AAD. Replayed frames (<code className="text-[#F3F4F6]">counter &lt;= lastCounter</code>) are strictly rejected.
+            </p>
+            <div className="rounded-[4px] border border-[#23262E] bg-[#111215] p-2 text-[10px] text-[#F3F4F6]">
+              AAD = sessionId(4B) || counterBE(4B) || FLG(1B) · destroySession() zeroes RAM
+            </div>
+          </div>
+        </div>
+      </div>
+
       {/* DSP & Security Architecture Grid */}
       <div className="grid flex-1 grid-cols-1 md:grid-cols-2">
         <div className="space-y-3 border-b border-[#23262E] bg-[#0A0B0D] p-4 sm:p-5 md:border-r md:border-b-0">
@@ -241,7 +293,7 @@ export function ProtocolDocsTab() {
             <div className="flex items-start gap-2">
               <Lock className="mt-0.5 h-4 w-4 shrink-0 text-[#FF5500]" />
               <span>
-                <strong className="text-[#F3F4F6]">Zero-Knowledge Vault:</strong> Optional PIN encryption derives a 256-bit key via PBKDF2-SHA256 (100,000 iterations) + AES-GCM-256 with random 8B salt and 12B IV entirely offline inside <code className="font-mono text-[#F3F4F6]">crypto.subtle</code>.
+                <strong className="text-[#F3F4F6]">Broadcast PIN Vault (v1.0):</strong> Remains intact for 1-to-many room sharing via PBKDF2-SHA256 (100,000 iterations) + AES-GCM-256 inside <code className="font-mono text-[#F3F4F6]">crypto.subtle</code>.
               </span>
             </div>
           </div>

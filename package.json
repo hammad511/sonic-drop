@@ -1,7 +1,7 @@
 {
   "name": "sonic-drop",
   "private": false,
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Offline, zero-network Acoustic Air-Gap Data Transfer & Protocol Analyzer powered by the Web Audio API.",
   "type": "module",
   "license": "MIT",

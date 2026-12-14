@@ -1,4 +1,9 @@
-import type { CarrierBandId, PayloadKind, SymbolSpeedId } from '../audio/config';
+import type {
+  CarrierBandId,
+  PacketType,
+  PayloadKind,
+  SymbolSpeedId,
+} from '../audio/config';
 
 export interface WifiPayloadData {
   kind: 'wifi';
@@ -276,6 +281,10 @@ export interface PacketHistoryRecord {
   ackRequested: boolean;
   ackSent: boolean;
   payloadKind: PayloadKind;
+  packetType?: PacketType;
+  ecdhCounter?: number;
+  ecdhSessionIdHex?: string;
+  replayBlocked?: boolean;
   decryptedText: string | null;
   rawPayloadBytes: Uint8Array;
   rawFrameHex: string;

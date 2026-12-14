@@ -1,7 +1,10 @@
 import {
+  CODE_TO_PACKET_TYPE,
   CODE_TO_PAYLOAD_KIND,
+  PACKET_TYPE_CODES,
   PAYLOAD_KIND_CODES,
   PROTOCOL_CONSTANTS,
+  type PacketType,
   type PayloadKind,
 } from './config';
 
@@ -10,6 +13,7 @@ export interface FrameFlags {
   compressed: boolean;
   ackRequest: boolean;
   payloadKind: PayloadKind;
+  packetType: PacketType;
 }
 
 export interface EncodedFrame {
@@ -29,6 +33,7 @@ export interface EncodedFrame {
 export interface DecodedFrameResult {
   valid: boolean;
   crcValid: boolean;
+  flagsByte: number;
   flags: FrameFlags;
   payloadBytes: Uint8Array;
   rawWireBytes: Uint8Array;
@@ -414,6 +419,8 @@ export function packFlagsByte(flags: FrameFlags): number {
   if (flags.ackRequest) b |= PROTOCOL_CONSTANTS.FLAG_ACK_REQUEST;
   const kindCode = PAYLOAD_KIND_CODES[flags.payloadKind] ?? 0;
   b |= (kindCode << PROTOCOL_CONSTANTS.PAYLOAD_KIND_SHIFT) & PROTOCOL_CONSTANTS.PAYLOAD_KIND_MASK;
+  const typeCode = PACKET_TYPE_CODES[flags.packetType ?? 'standard'] ?? 0;
+  b |= (typeCode << PROTOCOL_CONSTANTS.PACKET_TYPE_SHIFT) & PROTOCOL_CONSTANTS.PACKET_TYPE_MASK;
   return b & 0xff;
 }
 
@@ -421,11 +428,15 @@ export function unpackFlagsByte(flagsByte: number): FrameFlags {
   const kindCode =
     (flagsByte & PROTOCOL_CONSTANTS.PAYLOAD_KIND_MASK) >>
     PROTOCOL_CONSTANTS.PAYLOAD_KIND_SHIFT;
+  const typeCode =
+    (flagsByte & PROTOCOL_CONSTANTS.PACKET_TYPE_MASK) >>
+    PROTOCOL_CONSTANTS.PACKET_TYPE_SHIFT;
   return {
     encrypted: (flagsByte & PROTOCOL_CONSTANTS.FLAG_ENCRYPTED) !== 0,
     compressed: (flagsByte & PROTOCOL_CONSTANTS.FLAG_COMPRESSED) !== 0,
     ackRequest: (flagsByte & PROTOCOL_CONSTANTS.FLAG_ACK_REQUEST) !== 0,
     payloadKind: CODE_TO_PAYLOAD_KIND[kindCode] ?? 'text',
+    packetType: CODE_TO_PACKET_TYPE[typeCode] ?? 'standard',
   };
 }
 
@@ -457,6 +468,7 @@ export interface EncodeFrameOptions {
   ackRequest?: boolean;
   enableCompression?: boolean;
   payloadKind?: PayloadKind;
+  packetType?: PacketType;
 }
 
 /**
@@ -472,14 +484,20 @@ export function encodeFrame(
     ackRequest = false,
     enableCompression = true,
     payloadKind = 'text',
+    packetType = 'standard',
   } = options;
 
   let wirePayload = rawPayload;
   let compressed = false;
   let compressionSavedBytes = 0;
 
-  // Don't compress already-encrypted high-entropy ciphertext
-  if (enableCompression && !encrypted && rawPayload.length >= 6) {
+  // Don't compress encrypted ciphertext or binary ECDH handshake/data frames
+  if (
+    packetType === 'standard' &&
+    enableCompression &&
+    !encrypted &&
+    rawPayload.length >= 6
+  ) {
     const candidate = compressBytes(rawPayload);
     if (candidate.length < rawPayload.length) {
       wirePayload = candidate;
@@ -495,10 +513,11 @@ export function encodeFrame(
   }
 
   const flags: FrameFlags = {
-    encrypted,
+    encrypted: encrypted || packetType === 'ecdh_data',
     compressed,
     ackRequest,
     payloadKind,
+    packetType,
   };
 
   const preamble = PROTOCOL_CONSTANTS.SYNC_PREAMBLE;
@@ -547,6 +566,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
     return {
       valid: false,
       crcValid: false,
+      flagsByte: 0,
       flags: unpackFlagsByte(0),
       payloadBytes: new Uint8Array(0),
       rawWireBytes: frameBytes,
@@ -562,6 +582,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
     return {
       valid: false,
       crcValid: false,
+      flagsByte: frameBytes[1],
       flags: unpackFlagsByte(frameBytes[1]),
       payloadBytes: new Uint8Array(0),
       rawWireBytes: frameBytes,
@@ -582,6 +603,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
     return {
       valid: false,
       crcValid: false,
+      flagsByte,
       flags,
       payloadBytes: new Uint8Array(0),
       rawWireBytes: frameBytes,
@@ -612,6 +634,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
     return {
       valid: false,
       crcValid: false,
+      flagsByte,
       flags,
       payloadBytes: repairedPayload,
       rawWireBytes: frameBytes.slice(0, expectedFrameLen),
@@ -630,6 +653,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
       return {
         valid: false,
         crcValid: true,
+        flagsByte,
         flags,
         payloadBytes: repairedPayload,
         rawWireBytes: frameBytes.slice(0, expectedFrameLen),
@@ -646,6 +670,7 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
   return {
     valid: true,
     crcValid: true,
+    flagsByte,
     flags,
     payloadBytes: finalPayload,
     rawWireBytes: frameBytes.slice(0, expectedFrameLen),
@@ -654,6 +679,156 @@ export function decodeFrame(frameBytes: Uint8Array): DecodedFrameResult {
     repairedBits,
     uncorrectableDetected: doubleBitErrorDetected && !crcValid,
   };
+}
+
+// ============================================================================
+// SonicDrop v2.0.0 — X25519 ECDH Handshake & Encrypted Data Frame Codecs
+// ============================================================================
+
+export interface EcdhHandshakePayload {
+  publicKey: Uint8Array; // 32 bytes X25519 raw public key
+  sessionId: Uint8Array; // 4 bytes session ID
+}
+
+export interface EcdhDataPayload {
+  messageCounter: number; // 32-bit unsigned monotonic counter
+  iv: Uint8Array; // 12 bytes AES-GCM IV
+  ciphertext: Uint8Array; // AES-256-GCM ciphertext + 16-byte auth tag
+}
+
+function packHandshakeBytes(
+  pubKey32: Uint8Array,
+  sessionId4: Uint8Array
+): Uint8Array {
+  if (pubKey32.length !== 32) {
+    throw new Error(`ECDH public key must be 32 bytes (got ${pubKey32.length}).`);
+  }
+  if (sessionId4.length !== 4) {
+    throw new Error(`ECDH sessionId must be 4 bytes (got ${sessionId4.length}).`);
+  }
+  const payload = new Uint8Array(36);
+  payload.set(pubKey32, 0);
+  payload.set(sessionId4, 32);
+  return payload;
+}
+
+/**
+ * Encodes an ECDH_INIT acoustic frame: [32B Initiator PubKey | 4B SessionId]
+ * protected by Hamming(7,4) FEC and CRC-8.
+ */
+export function encodeEcdhInitFrame(
+  initiatorPubKey32: Uint8Array,
+  sessionId4: Uint8Array,
+  options: { ackRequest?: boolean } = {}
+): EncodedFrame {
+  const payload = packHandshakeBytes(initiatorPubKey32, sessionId4);
+  return encodeFrame(payload, {
+    packetType: 'ecdh_init',
+    encrypted: false,
+    enableCompression: false,
+    ackRequest: options.ackRequest ?? false,
+    payloadKind: 'text',
+  });
+}
+
+/**
+ * Encodes an ECDH_REPLY acoustic frame: [32B Responder PubKey | 4B SessionId]
+ * protected by Hamming(7,4) FEC and CRC-8.
+ */
+export function encodeEcdhReplyFrame(
+  responderPubKey32: Uint8Array,
+  sessionId4: Uint8Array,
+  options: { ackRequest?: boolean } = {}
+): EncodedFrame {
+  const payload = packHandshakeBytes(responderPubKey32, sessionId4);
+  return encodeFrame(payload, {
+    packetType: 'ecdh_reply',
+    encrypted: false,
+    enableCompression: false,
+    ackRequest: options.ackRequest ?? false,
+    payloadKind: 'text',
+  });
+}
+
+/**
+ * Parses a 36-byte ECDH_INIT or ECDH_REPLY wire payload.
+ */
+export function parseEcdhHandshakePayload(
+  payloadBytes: Uint8Array
+): EcdhHandshakePayload | null {
+  if (payloadBytes.length !== 36) return null;
+  return {
+    publicKey: payloadBytes.slice(0, 32),
+    sessionId: payloadBytes.slice(32, 36),
+  };
+}
+
+/**
+ * Computes the exact FLG byte for an ECDH_DATA frame so the sender can bind
+ * it into AES-256-GCM AAD before sealing the payload.
+ */
+export function buildEcdhDataFlagsByte(
+  options: { ackRequest?: boolean; payloadKind?: PayloadKind } = {}
+): number {
+  return packFlagsByte({
+    encrypted: true,
+    compressed: false,
+    ackRequest: options.ackRequest ?? false,
+    payloadKind: options.payloadKind ?? 'text',
+    packetType: 'ecdh_data',
+  });
+}
+
+/**
+ * Encodes an ECDH_DATA acoustic frame: [4B Counter BE | 12B IV | Ciphertext + 16B GCM Tag]
+ * protected by Hamming(7,4) FEC and CRC-8.
+ */
+export function encodeEcdhDataFrame(
+  messageCounter: number,
+  iv12: Uint8Array,
+  ciphertextWithTag: Uint8Array,
+  options: { ackRequest?: boolean; payloadKind?: PayloadKind } = {}
+): EncodedFrame {
+  if (iv12.length !== 12) {
+    throw new Error(`ECDH_DATA IV must be 12 bytes (got ${iv12.length}).`);
+  }
+  if (ciphertextWithTag.length < 16) {
+    throw new Error('ECDH_DATA ciphertext must include a 16-byte GCM tag.');
+  }
+
+  const totalLen = 4 + 12 + ciphertextWithTag.length;
+  const buf = new ArrayBuffer(totalLen);
+  const payload = new Uint8Array(buf);
+  const view = new DataView(buf);
+  view.setUint32(0, messageCounter >>> 0, false);
+  payload.set(iv12, 4);
+  payload.set(ciphertextWithTag, 16);
+
+  return encodeFrame(payload, {
+    packetType: 'ecdh_data',
+    encrypted: true,
+    enableCompression: false,
+    ackRequest: options.ackRequest ?? false,
+    payloadKind: options.payloadKind ?? 'text',
+  });
+}
+
+/**
+ * Parses an ECDH_DATA wire payload into counter, IV, and ciphertext+tag.
+ */
+export function parseEcdhDataPayload(
+  payloadBytes: Uint8Array
+): EcdhDataPayload | null {
+  if (payloadBytes.length < 32) return null;
+  const view = new DataView(
+    payloadBytes.buffer,
+    payloadBytes.byteOffset,
+    payloadBytes.byteLength
+  );
+  const messageCounter = view.getUint32(0, false);
+  const iv = payloadBytes.slice(4, 16);
+  const ciphertext = payloadBytes.slice(16);
+  return { messageCounter, iv, ciphertext };
 }
 
 export function formatHex(bytes: Uint8Array): string {

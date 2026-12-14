@@ -8,12 +8,17 @@ import {
   ShieldCheck,
   Trash2,
 } from 'lucide-react';
+import type { EcdhController } from '../App';
 import {
   type CarrierBandId,
   type SymbolSpeedId,
 } from '../audio/config';
 import { emitAckChirp } from '../audio/handshake';
-import { formatHex } from '../audio/protocol';
+import {
+  formatHex,
+  parseEcdhDataPayload,
+  parseEcdhHandshakePayload,
+} from '../audio/protocol';
 import {
   AcousticReceiver,
   type ReceivedPacketEvent,
@@ -21,11 +26,16 @@ import {
   type ReceiverTelemetry,
 } from '../audio/receiver';
 import {
+  bytesToHexCompact,
+  EcdhSessionError,
+} from '../crypto/ecdhSession';
+import {
   exportHistoryToCsv,
   exportHistoryToJson,
   triggerFileDownload,
   type PacketHistoryRecord,
 } from '../utils/payloadParser';
+import { EcdhHandshakePanel } from './EcdhHandshakePanel';
 import { SmartPayloadCard } from './SmartPayloadCard';
 import { SpectrumVisualizer } from './SpectrumVisualizer';
 
@@ -34,6 +44,7 @@ interface ReceiveConsoleProps {
   speed: SymbolSpeedId;
   onSampleRateDetected: (rate: number) => void;
   onReceiveStateChange: (active: boolean) => void;
+  ecdh: EcdhController;
 }
 
 const STATE_PIPELINE: readonly { id: ReceiverState; label: string }[] = [
@@ -48,6 +59,7 @@ export function ReceiveConsole({
   speed,
   onSampleRateDetected,
   onReceiveStateChange,
+  ecdh,
 }: ReceiveConsoleProps) {
   const [listening, setListening] = useState(false);
   const [autoAck, setAutoAck] = useState(true);
@@ -59,6 +71,8 @@ export function ReceiveConsole({
   const receiverRef = useRef<AcousticReceiver | null>(null);
   const autoAckRef = useRef(autoAck);
   autoAckRef.current = autoAck;
+  const ecdhRef = useRef(ecdh);
+  ecdhRef.current = ecdh;
 
   useEffect(() => {
     receiverRef.current?.updateConfig(band, speed);
@@ -76,7 +90,12 @@ export function ReceiveConsole({
   }, []);
 
   const handlePacket = (event: ReceivedPacketEvent) => {
+    void processIncomingPacket(event);
+  };
+
+  const processIncomingPacket = async (event: ReceivedPacketEvent) => {
     const { result } = event;
+    const pktType = result.flags.packetType;
     const shouldAck =
       result.valid && result.flags.ackRequest && autoAckRef.current;
 
@@ -84,6 +103,215 @@ export function ReceiveConsole({
       void emitAckChirp().catch(() => undefined);
     }
 
+    // Handle X25519 ECDH_INIT automatically on Receive bus
+    if (result.valid && pktType === 'ecdh_init') {
+      const handshake = parseEcdhHandshakePayload(result.payloadBytes);
+      if (handshake) {
+        const sidHex = bytesToHexCompact(handshake.sessionId);
+        void ecdhRef.current.handleIncomingInit(
+          handshake.publicKey,
+          handshake.sessionId
+        );
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: true,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: false,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: 'text',
+            packetType: 'ecdh_init',
+            ecdhSessionIdHex: sidHex,
+            decryptedText: `ECDH_INIT received (SID 0x${sidHex}) — auto-replied with 32B X25519 public key. Verify 4-Emoji SAS above.`,
+            rawPayloadBytes: result.payloadBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+          },
+          ...prev,
+        ]);
+        return;
+      }
+    }
+
+    // Handle X25519 ECDH_REPLY automatically
+    if (result.valid && pktType === 'ecdh_reply') {
+      const handshake = parseEcdhHandshakePayload(result.payloadBytes);
+      if (handshake) {
+        const sidHex = bytesToHexCompact(handshake.sessionId);
+        await ecdhRef.current.handleIncomingReply(
+          handshake.publicKey,
+          handshake.sessionId
+        );
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: true,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: false,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: 'text',
+            packetType: 'ecdh_reply',
+            ecdhSessionIdHex: sidHex,
+            decryptedText: `ECDH_REPLY verified (SID 0x${sidHex}) — compare 4-Emoji SAS above to unlock channel.`,
+            rawPayloadBytes: result.payloadBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+          },
+          ...prev,
+        ]);
+        return;
+      }
+    }
+
+    // Handle X25519 ECDH_DATA with AES-256-GCM AAD + Replay Protection
+    if (result.valid && pktType === 'ecdh_data') {
+      const parsed = parseEcdhDataPayload(result.payloadBytes);
+      const activeSession = ecdhRef.current.sessionRef.current;
+
+      if (!parsed) {
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: false,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: true,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: result.flags.payloadKind,
+            packetType: 'ecdh_data',
+            decryptedText: null,
+            rawPayloadBytes: result.payloadBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+            error: 'Malformed ECDH_DATA payload.',
+          },
+          ...prev,
+        ]);
+        return;
+      }
+
+      if (!activeSession || activeSession.getStatus() !== 'VERIFIED') {
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: false,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: true,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: result.flags.payloadKind,
+            packetType: 'ecdh_data',
+            ecdhCounter: parsed.messageCounter,
+            decryptedText: null,
+            rawPayloadBytes: result.payloadBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+            error: 'Received ECDH_DATA packet but no SAS-verified X25519 session is active.',
+          },
+          ...prev,
+        ]);
+        return;
+      }
+
+      try {
+        const plaintextBytes = await activeSession.decryptMessage(
+          parsed.messageCounter,
+          parsed.iv,
+          parsed.ciphertext,
+          result.flagsByte
+        );
+        ecdhRef.current.syncSnapshot();
+        const decryptedText = new TextDecoder().decode(plaintextBytes);
+        const sidHex = activeSession.getSnapshot().sessionIdHex;
+
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: true,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: true,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: result.flags.payloadKind,
+            packetType: 'ecdh_data',
+            ecdhCounter: parsed.messageCounter,
+            ecdhSessionIdHex: sidHex,
+            decryptedText,
+            rawPayloadBytes: plaintextBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+          },
+          ...prev,
+        ]);
+      } catch (err) {
+        const isReplay =
+          err instanceof EcdhSessionError && err.code === 'REPLAY_DETECTED';
+        setHistory((prev) => [
+          {
+            id: event.id,
+            timestamp: event.timestamp,
+            band: event.band,
+            speed: event.speed,
+            snrDb: event.snrDb,
+            latencyMs: event.latencyMs,
+            valid: false,
+            crcValid: true,
+            repairedBits: result.repairedBits,
+            encrypted: true,
+            compressed: false,
+            ackRequested: result.flags.ackRequest,
+            ackSent: shouldAck,
+            payloadKind: result.flags.payloadKind,
+            packetType: 'ecdh_data',
+            ecdhCounter: parsed.messageCounter,
+            replayBlocked: isReplay,
+            decryptedText: null,
+            rawPayloadBytes: result.payloadBytes,
+            rawFrameHex: formatHex(result.rawWireBytes),
+            error:
+              err instanceof Error
+                ? err.message
+                : 'ECDH_DATA decryption or authentication failed.',
+          },
+          ...prev,
+        ]);
+      }
+      return;
+    }
+
+    // Standard Broadcast / AES-256 PIN Packet
     const decryptedText =
       result.valid && !result.flags.encrypted
         ? new TextDecoder().decode(result.payloadBytes)
@@ -104,6 +332,7 @@ export function ReceiveConsole({
       ackRequested: result.flags.ackRequest,
       ackSent: shouldAck,
       payloadKind: result.flags.payloadKind,
+      packetType: pktType,
       decryptedText,
       rawPayloadBytes: result.payloadBytes,
       rawFrameHex: formatHex(result.rawWireBytes),
@@ -165,6 +394,10 @@ export function ReceiveConsole({
   const snrPercent = Math.min(100, Math.max(0, (snrDb / 35) * 100));
   const verifiedCount = history.filter((h) => h.valid).length;
   const repairedTotal = history.reduce((acc, h) => acc + h.repairedBits, 0);
+  const showSessionBanner =
+    ecdh.snapshot !== null &&
+    ecdh.snapshot.status !== 'IDLE' &&
+    ecdh.snapshot.status !== 'DESTROYED';
 
   return (
     <div className="flex flex-1 flex-col border-b border-[#23262E]">
@@ -203,6 +436,9 @@ export function ReceiveConsole({
             <span className="rounded-[4px] border border-[#23262E] bg-[#08090B] px-2 py-1">
               AGC: OFF
             </span>
+            <span className="rounded-[4px] border border-[#23262E] bg-[#08090B] px-2 py-1 text-[#F3F4F6]">
+              ECDH AUTO-REPLY: ON
+            </span>
           </div>
         </div>
 
@@ -234,6 +470,24 @@ export function ReceiveConsole({
         </div>
       </div>
 
+      {/* Live X25519 Responder / SAS Verification Panel when Handshake Active */}
+      {showSessionBanner && (
+        <div className="border-b border-[#23262E] bg-[#111215] px-4 py-3">
+          <EcdhHandshakePanel
+            snapshot={ecdh.snapshot}
+            statusMessage={ecdh.statusMessage}
+            busy={ecdh.busy}
+            listeningForReply={ecdh.listeningForReply}
+            onStartHandshake={() => void ecdh.startHandshake()}
+            onRebroadcastHandshake={() => void ecdh.rebroadcastHandshake()}
+            onConfirmSas={ecdh.confirmSas}
+            onAbortMitm={ecdh.abortMitm}
+            onDestroySession={ecdh.destroySession}
+            compact
+          />
+        </div>
+      )}
+
       {micError && (
         <div className="border-b border-[#EF4444]/40 bg-[#EF4444]/10 px-4 py-2.5 font-mono text-xs text-[#EF4444]">
           Microphone Error: {micError}. Check browser permissions or use the{' '}
@@ -249,7 +503,6 @@ export function ReceiveConsole({
 
         {/* Right Telemetry Stack */}
         <div className="flex flex-col justify-between bg-[#111215] p-4 lg:col-span-4">
-          {/* SNR Meter */}
           <div className="space-y-3 border-b border-[#23262E] pb-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -304,7 +557,6 @@ export function ReceiveConsole({
             </div>
           </div>
 
-          {/* State Machine & Bit Stream */}
           <div className="space-y-3 pt-4">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
@@ -445,7 +697,7 @@ export function ReceiveConsole({
         {history.length === 0 ? (
           <div className="hw-recessed rounded-[6px] p-8 text-center">
             <p className="font-mono text-xs text-[#7C8290]">
-              No acoustic packets captured yet. Start the receiver above and transmit from another device — or test single-device decoding in the{' '}
+              No acoustic packets captured yet. Start the receiver above and transmit from another device — or test single-device X25519 + SAS handshakes in the{' '}
               <span className="text-[#F3F4F6]">Noise Lab</span>.
             </p>
           </div>

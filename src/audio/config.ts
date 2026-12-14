@@ -4,6 +4,8 @@ export type SymbolSpeedId = 'standard' | 'turbo';
 
 export type PayloadKind = 'text' | 'url' | 'wifi' | 'code' | 'contact';
 
+export type PacketType = 'standard' | 'ecdh_init' | 'ecdh_reply' | 'ecdh_data';
+
 export interface CarrierBandConfig {
   id: CarrierBandId;
   name: string;
@@ -99,10 +101,26 @@ export const PROTOCOL_CONSTANTS = {
   FLAG_ACK_REQUEST: 0x04,
   PAYLOAD_KIND_SHIFT: 3,
   PAYLOAD_KIND_MASK: 0x38, // bits 3..5
+  PACKET_TYPE_SHIFT: 6,
+  PACKET_TYPE_MASK: 0xc0, // bits 6..7 (00=standard, 01=ECDH_INIT, 10=ECDH_REPLY, 11=ECDH_DATA)
   MAX_PAYLOAD_BYTES: 255,
   RAMP_TIME_SEC: 0.004, // 4ms attack/release to eliminate speaker clicks
   FFT_SIZE: 2048,
 } as const;
+
+export const PACKET_TYPE_CODES: Record<PacketType, number> = {
+  standard: 0,
+  ecdh_init: 1,
+  ecdh_reply: 2,
+  ecdh_data: 3,
+};
+
+export const CODE_TO_PACKET_TYPE: Record<number, PacketType> = {
+  0: 'standard',
+  1: 'ecdh_init',
+  2: 'ecdh_reply',
+  3: 'ecdh_data',
+};
 
 export const PAYLOAD_KIND_CODES: Record<PayloadKind, number> = {
   text: 0,

@@ -112,7 +112,18 @@ export function SmartPayloadCard({
                 ) : (
                   <Unlock className="h-2.5 w-2.5" />
                 )}
-                AES-256
+                {record.packetType === 'ecdh_data'
+                  ? `X25519 E2EE${record.ecdhCounter ? ` #${record.ecdhCounter}` : ''}`
+                  : 'AES-256'}
+              </span>
+            </>
+          )}
+          {(record.packetType === 'ecdh_init' ||
+            record.packetType === 'ecdh_reply') && (
+            <>
+              <span>·</span>
+              <span className="text-[#FF5500]">
+                {record.packetType.toUpperCase()}
               </span>
             </>
           )}
@@ -140,7 +151,11 @@ export function SmartPayloadCard({
           ) : (
             <span className="inline-flex items-center gap-1 rounded-[4px] border border-[#EF4444]/40 bg-[#EF4444]/10 px-1.5 py-0.5 font-semibold text-[#EF4444]">
               <ShieldAlert className="h-3 w-3" />
-              CRC-8 CORRUPTED
+              {record.replayBlocked
+                ? 'REPLAY BLOCKED'
+                : record.crcValid
+                  ? 'AUTH REJECTED'
+                  : 'CRC-8 CORRUPTED'}
             </span>
           )}
         </div>
