@@ -168,7 +168,7 @@ No second device or microphone is required to test the full DSP and cryptography
 
 # 7. Live Demo & Screenshots
 
-- **Live Demo:** [https://sonic-drop.vercel.app](https://sonic-drop.vercel.app) *(placeholder — update after Vercel deployment)*
+- **Live Demo:** [https://sonic-drop-cyan.vercel.app](https://sonic-drop-cyan.vercel.app)
 
 ### Interface Previews
 

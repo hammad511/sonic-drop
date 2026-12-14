@@ -15,9 +15,11 @@ dist/
 dist-ssr/
 *.local
 .vite/
+.vercel/
 
 # Environment files
 .env
+.env*
 .env.*
 .env.local
 .env.*.local
@@ -39,3 +41,5 @@ coverage/
 
 # TypeScript build cache
 *.tsbuildinfo
+
+.vercel
