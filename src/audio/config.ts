@@ -37,17 +37,19 @@ export interface SymbolSpeedConfig {
 }
 
 /**
- * 16 distinct audible carrier frequencies (1.6 kHz to 4.6 kHz, 200 Hz spacing)
+ * 16 distinct sub-octave audible carrier frequencies (2.2 kHz to 4.075 kHz, 125 Hz spacing)
  * encoding 4 bits (1 hex nibble 0x0..0xF) per tone for 4x faster acoustic transfer.
+ * Strictly sub-octave (4075 / 2200 = 1.85 < 2.0) so speaker 2nd harmonics (>= 4.4 kHz)
+ * can NEVER fall inside the carrier band.
  */
 export const FSK16_FREQUENCIES: readonly number[] = [
-  1600, 1800, 2000, 2200, 2400, 2600, 2800, 3000,
-  3200, 3400, 3600, 3800, 4000, 4200, 4400, 4600,
+  2200, 2325, 2450, 2575, 2700, 2825, 2950, 3075,
+  3200, 3325, 3450, 3575, 3700, 3825, 3950, 4075,
 ] as const;
 
 /**
  * 4-nibble acoustic sync header prepended before 0xAB in 16-FSK mode.
- * Spans lowest (0x0=1.6k) to highest (0xF=4.6k) tones for automatic slope equalization.
+ * Spans lowest (0x0=2.2k) to highest (0xF=4.075k) tones for automatic slope equalization.
  */
 export const FSK16_SYNC_PREFIX_NIBBLES: readonly number[] = [0x0, 0xf, 0x5, 0xa] as const;
 
@@ -63,16 +65,16 @@ export const CARRIER_BANDS: Record<CarrierBandId, CarrierBandConfig> = {
   'fast-16fsk': {
     id: 'fast-16fsk',
     name: 'Fast 16-FSK (4× Speed)',
-    shortName: '1.6–4.6 kHz · 4×',
+    shortName: '2.2–4.1 kHz · 4×',
     modulation: '16fsk',
     bitsPerSymbol: 4,
-    freq0: 1600,
-    freq1: 4600,
+    freq0: 2200,
+    freq1: 4075,
     symbolFreqs: FSK16_FREQUENCIES,
-    minDisplayHz: 1000,
-    maxDisplayHz: 5400,
+    minDisplayHz: 1600,
+    maxDisplayHz: 4600,
     description:
-      '16-tone multi-frequency modulation (4 bits/tone, up to 72 bps) — 4× faster for long text and X25519 handshakes.',
+      'Sub-octave 16-tone modulation (2.2–4.1 kHz, 4 bits/tone, up to 72 bps) — harmonic-free & 4× faster for long text and E2EE.',
     audibility: 'Audible Multi-Tone (4×)',
     accentColor: '#FF5500',
   },

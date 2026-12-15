@@ -1209,7 +1209,7 @@ export function TransmitConsole({
               </span>
               <span className="text-[#7C8290]">
                 {bandCfg.modulation === '16fsk'
-                  ? '16-FSK: 1.6–4.6 kHz (4 bits/sym) · 4ms Envelope'
+                  ? '16-FSK: 2.2–4.1 kHz (Sub-Octave · 4 bits/sym) · 4ms Envelope'
                   : `F0: ${bandCfg.freq0} Hz · F1: ${bandCfg.freq1} Hz · 4ms Envelope`}
               </span>
             </>

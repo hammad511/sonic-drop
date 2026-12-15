@@ -326,7 +326,7 @@ export function SpectrumVisualizer({
         </div>
         <div className="flex items-center gap-3 font-mono text-[10px] text-[#7C8290]">
           {bandCfg.modulation === '16fsk' ? (
-            <span className="text-[#FF5500]">16-FSK: 1.6–4.6 kHz (4 bits/sym)</span>
+            <span className="text-[#FF5500]">16-FSK: 2.2–4.1 kHz (4 bits/sym)</span>
           ) : (
             <>
               <span>F0: {(bandCfg.freq0 / 1000).toFixed(1)} kHz</span>

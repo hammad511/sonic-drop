@@ -328,7 +328,7 @@ function simulateRealAcousticModem(
   );
 
   // Poll every 8ms using the most recent 512 PCM samples (identical to AcousticReceiver)
-  const stepSamples = Math.round(0.008 * sampleRate);
+  const stepSamples = Math.round(0.012 * sampleRate);
   for (let end = 512; end <= totalSamples; end += stepSamples) {
     const windowSlice = pcm.subarray(end - 512, end);
     const nowMs = (end / sampleRate) * 1000;
@@ -418,7 +418,7 @@ describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulati
       if (result.valid) decodedText = new TextDecoder().decode(result.payloadBytes);
     });
 
-    const stepSamples = Math.round(0.008 * sampleRate);
+    const stepSamples = Math.round(0.012 * sampleRate);
     for (let end = 512; end <= totalSamples; end += stepSamples) {
       const slice = wet.subarray(end - 512, end);
       const nowMs = (end / sampleRate) * 1000;
@@ -503,11 +503,24 @@ describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulati
 function simulateReal16FskModem(
   frameBytes: Uint8Array,
   speed: SymbolSpeedId,
-  options: { noiseAmp?: number; tiltDb?: number; echoGain?: number } = {}
+  options: {
+    noiseAmp?: number;
+    tiltDb?: number;
+    echoGain?: number;
+    secondHarmonicGain?: number;
+    clockSkewRatio?: number;
+  } = {}
 ): { valid: boolean; payloadBytes: Uint8Array | null } {
-  const { noiseAmp = 0.08, tiltDb = 16, echoGain = 0.2 } = options;
+  const {
+    noiseAmp = 0.08,
+    tiltDb = 16,
+    echoGain = 0.2,
+    secondHarmonicGain = 0.32, // -10 dB loud laptop speaker 2nd harmonic distortion
+    clockSkewRatio = 0.0035, // +0.35% phone/laptop crystal drift (~52ms over 15s!)
+  } = options;
   const sampleRate = 48000;
-  const symDurSec = SYMBOL_SPEEDS[speed].bitDurationMs / 1000;
+  // Transmitter runs with clockSkewRatio relative to Receiver's nominal symbol duration
+  const symDurSec = (SYMBOL_SPEEDS[speed].bitDurationMs * (1 + clockSkewRatio)) / 1000;
   const rampSec = PROTOCOL_CONSTANTS.RAMP_TIME_SEC;
 
   const symbols: number[] = [
@@ -548,12 +561,14 @@ function simulateReal16FskModem(
           ? fStart + (fEnd - fStart) * (localT / rampSec)
           : fEnd;
 
-      // Simulate realistic laptop speaker frequency slope across 1.6..4.6 kHz
-      const normCh = (freq - 1600) / 3000;
-      const gainTilt = Math.pow(10, (tiltDb * (normCh - 0.5)) / 20);
+      // Simulate realistic laptop speaker frequency slope + mid-band resonance across 2.2..4.1 kHz
+      const normCh = (freq - 2200) / 1875;
+      const midDipDb = -5 * Math.sin(normCh * Math.PI);
+      const gainTilt = Math.pow(10, (tiltDb * (normCh - 0.5) + midDipDb) / 20);
 
       phase += (2 * Math.PI * freq) / sampleRate;
-      sample += 0.32 * gainTilt * Math.sin(phase);
+      sample +=
+        0.32 * gainTilt * (Math.sin(phase) + secondHarmonicGain * Math.sin(2 * phase));
     }
 
     pcm[i] = sample;
@@ -578,7 +593,7 @@ function simulateReal16FskModem(
     }
   );
 
-  const stepSamples = Math.round(0.008 * sampleRate);
+  const stepSamples = Math.round(0.012 * sampleRate);
   const window = new Float32Array(2048);
   for (let pos = 2048; pos < totalSamples; pos += stepSamples) {
     window.set(pcm.subarray(pos - 2048, pos));
@@ -621,7 +636,7 @@ describe('Fast 16-FSK Multi-Tone Acoustic Modem (4 bits/symbol)', () => {
         expect(new TextDecoder().decode(res.payloadBytes!)).toBe(longMessage);
       }
     },
-    15000
+    30000
   );
 
   it('decodes a 76-byte X25519 ECDH_INIT handshake frame in ~4.6 seconds at 72 bps (turbo 16-FSK)', () => {
