@@ -66,6 +66,8 @@ export function ReceiveConsole({
   const [snrThreshold, setSnrThreshold] = useState(8);
   const [micError, setMicError] = useState<string | null>(null);
   const [telemetry, setTelemetry] = useState<ReceiverTelemetry | null>(null);
+  const telemetryRef = useRef<ReceiverTelemetry | null>(null);
+  const lastUiTelemetryAt = useRef<number>(0);
   const [history, setHistory] = useState<PacketHistoryRecord[]>([]);
 
   const receiverRef = useRef<AcousticReceiver | null>(null);
@@ -348,6 +350,7 @@ export function ReceiveConsole({
     if (listening) {
       receiverRef.current?.stop();
       receiverRef.current = null;
+      telemetryRef.current = null;
       setListening(false);
       setTelemetry(null);
       onReceiveStateChange(false);
@@ -358,7 +361,15 @@ export function ReceiveConsole({
       band,
       speed,
       snrThresholdDb: snrThreshold,
-      onTelemetry: (t) => setTelemetry(t),
+      onTelemetry: (t) => {
+        const prevState = telemetryRef.current?.state;
+        telemetryRef.current = t;
+        const now = performance.now();
+        if (t.state !== prevState || now - lastUiTelemetryAt.current >= 150) {
+          lastUiTelemetryAt.current = now;
+          setTelemetry(t);
+        }
+      },
       onPacket: handlePacket,
       onError: (err) => setMicError(err.message),
     });
@@ -498,7 +509,7 @@ export function ReceiveConsole({
       {/* Main Split Grid: Spectrum + Telemetry */}
       <div className="grid grid-cols-1 border-b border-[#23262E] lg:grid-cols-12">
         <div className="border-b border-[#23262E] bg-[#0A0B0D] p-4 lg:col-span-8 lg:border-r lg:border-b-0">
-          <SpectrumVisualizer band={band} telemetry={telemetry} active={listening} />
+          <SpectrumVisualizer band={band} telemetryRef={telemetryRef} active={listening} />
         </div>
 
         {/* Right Telemetry Stack */}

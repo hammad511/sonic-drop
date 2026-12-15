@@ -86,6 +86,8 @@ export function LoopbackLab({
   const [monitorSpeakers, setMonitorSpeakers] = useState(false);
 
   const [telemetry, setTelemetry] = useState<ReceiverTelemetry | null>(null);
+  const telemetryRef = useRef<ReceiverTelemetry | null>(null);
+  const lastUiTelemetryAt = useRef<number>(0);
   const [txProgress, setTxProgress] = useState<TransmitProgress | null>(null);
   const [loopbackHistory, setLoopbackHistory] = useState<PacketHistoryRecord[]>(
     []
@@ -168,6 +170,7 @@ export function LoopbackLab({
       abortRef.current?.abort();
       labRef.current?.stop();
       labRef.current = null;
+      telemetryRef.current = null;
       setBusActive(false);
       setTransmitting(false);
       setTelemetry(null);
@@ -184,7 +187,15 @@ export function LoopbackLab({
         monitorSpeakers,
       },
       {
-        onTelemetry: (t) => setTelemetry(t),
+        onTelemetry: (t) => {
+          const prevState = telemetryRef.current?.state;
+          telemetryRef.current = t;
+          const now = performance.now();
+          if (t.state !== prevState || now - lastUiTelemetryAt.current >= 150) {
+            lastUiTelemetryAt.current = now;
+            setTelemetry(t);
+          }
+        },
         onPacket: handlePacket,
       }
     );
@@ -873,7 +884,7 @@ export function LoopbackLab({
       <div className="border-b border-[#23262E] bg-[#0A0B0D] p-4">
         <SpectrumVisualizer
           band={band}
-          telemetry={telemetry}
+          telemetryRef={telemetryRef}
           active={busActive}
           title={`Loopback Virtual Acoustic Bus (${noiseColor.toUpperCase()} NOISE ${Math.round(noiseLevel * 100)}% · STATE: ${telemetry?.state ?? 'OFFLINE'} · SNR: ${(telemetry?.snrDb ?? 0).toFixed(1)} dB)`}
         />

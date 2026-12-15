@@ -4,7 +4,7 @@ import type { ReceiverTelemetry } from '../audio/receiver';
 
 interface SpectrumVisualizerProps {
   band: CarrierBandId;
-  telemetry: ReceiverTelemetry | null;
+  telemetryRef: React.RefObject<ReceiverTelemetry | null>;
   active: boolean;
   title?: string;
 }
@@ -44,7 +44,7 @@ function intensityToRgb(t: number): [number, number, number] {
 
 export function SpectrumVisualizer({
   band,
-  telemetry,
+  telemetryRef,
   active,
   title = 'FFT Frequency Spectrum & Waterfall Spectrogram',
 }: SpectrumVisualizerProps) {
@@ -73,76 +73,117 @@ export function SpectrumVisualizer({
     const minHz = bandCfg.minDisplayHz;
     const maxHz = bandCfg.maxDisplayHz;
     const hzSpan = maxHz - minHz;
-
     const freqToX = (hz: number) => ((hz - minHz) / hzSpan) * width;
-
-    // 1. Draw FFT Spectrum Canvas (#08090B recessed instrument backdrop)
-    specCtx.fillStyle = '#08090B';
-    specCtx.fillRect(0, 0, width, specH);
-
-    // Horizontal dB hairline grid lines (-100 to -20 dBFS)
-    specCtx.strokeStyle = '#17191E';
-    specCtx.lineWidth = 1;
-    for (let db = -100; db <= -20; db += 20) {
-      const y = ((db - -20) / (-115 - -20)) * specH;
-      specCtx.beginPath();
-      specCtx.moveTo(0, y);
-      specCtx.lineTo(width, y);
-      specCtx.stroke();
-
-      specCtx.fillStyle = '#525866';
-      specCtx.font = '10px JetBrains Mono, monospace';
-      specCtx.fillText(`${db} dB`, 6, Math.max(11, y - 3));
-    }
-
-    // Frequency vertical grid lines
-    const stepHz = hzSpan <= 4500 ? 500 : 1000;
-    const firstTick = Math.ceil(minHz / stepHz) * stepHz;
-    for (let hz = firstTick; hz <= maxHz; hz += stepHz) {
-      const x = freqToX(hz);
-      specCtx.strokeStyle = '#17191E';
-      specCtx.beginPath();
-      specCtx.moveTo(x, 0);
-      specCtx.lineTo(x, specH);
-      specCtx.stroke();
-
-      specCtx.fillStyle = '#7C8290';
-      specCtx.font = '10px JetBrains Mono, monospace';
-      specCtx.fillText(`${(hz / 1000).toFixed(1)}k`, x + 3, specH - 6);
-    }
-
-    // Target carrier markers (Bit 0 = Muted Silver, Bit 1 = Signal Orange #FF5500)
     const x0 = freqToX(bandCfg.freq0);
     const x1 = freqToX(bandCfg.freq1);
 
-    specCtx.fillStyle = 'rgba(243, 244, 246, 0.04)';
-    specCtx.fillRect(x0 - 9, 0, 18, specH);
-    specCtx.fillStyle = 'rgba(255, 85, 0, 0.08)';
-    specCtx.fillRect(x1 - 9, 0, 18, specH);
+    // Pre-allocate reusable 2px waterfall row ImageData (zero per-frame GC churn)
+    const scrollStep = 2;
+    const rowImage = wfCtx.createImageData(width, scrollStep);
+    const pixels = rowImage.data;
 
-    specCtx.setLineDash([4, 3]);
-    specCtx.strokeStyle = '#7C8290';
-    specCtx.lineWidth = 1.25;
-    specCtx.beginPath();
-    specCtx.moveTo(x0, 0);
-    specCtx.lineTo(x0, specH);
-    specCtx.stroke();
+    const drawGridAndMarkers = () => {
+      specCtx.fillStyle = '#08090B';
+      specCtx.fillRect(0, 0, width, specH);
 
-    specCtx.strokeStyle = '#FF5500';
-    specCtx.lineWidth = 1.5;
-    specCtx.beginPath();
-    specCtx.moveTo(x1, 0);
-    specCtx.lineTo(x1, specH);
-    specCtx.stroke();
-    specCtx.setLineDash([]);
+      specCtx.strokeStyle = '#17191E';
+      specCtx.lineWidth = 1;
+      for (let db = -100; db <= -20; db += 20) {
+        const y = ((db - -20) / (-115 - -20)) * specH;
+        specCtx.beginPath();
+        specCtx.moveTo(0, y);
+        specCtx.lineTo(width, y);
+        specCtx.stroke();
 
-    specCtx.font = '600 10px JetBrains Mono, monospace';
-    specCtx.fillStyle = '#F3F4F6';
-    specCtx.fillText(`F0 · ${(bandCfg.freq0 / 1000).toFixed(1)}k`, x0 + 5, 14);
-    specCtx.fillStyle = '#FF5500';
-    specCtx.fillText(`F1 · ${(bandCfg.freq1 / 1000).toFixed(1)}k`, x1 + 5, 14);
+        specCtx.fillStyle = '#525866';
+        specCtx.font = '10px JetBrains Mono, monospace';
+        specCtx.fillText(`${db} dB`, 6, Math.max(11, y - 3));
+      }
 
-    if (active && telemetry && telemetry.fftData.length > 0) {
+      const stepHz = hzSpan <= 4500 ? 500 : 1000;
+      const firstTick = Math.ceil(minHz / stepHz) * stepHz;
+      for (let hz = firstTick; hz <= maxHz; hz += stepHz) {
+        const x = freqToX(hz);
+        specCtx.strokeStyle = '#17191E';
+        specCtx.beginPath();
+        specCtx.moveTo(x, 0);
+        specCtx.lineTo(x, specH);
+        specCtx.stroke();
+
+        specCtx.fillStyle = '#7C8290';
+        specCtx.font = '10px JetBrains Mono, monospace';
+        specCtx.fillText(`${(hz / 1000).toFixed(1)}k`, x + 3, specH - 6);
+      }
+
+      specCtx.fillStyle = 'rgba(243, 244, 246, 0.04)';
+      specCtx.fillRect(x0 - 9, 0, 18, specH);
+      specCtx.fillStyle = 'rgba(255, 85, 0, 0.08)';
+      specCtx.fillRect(x1 - 9, 0, 18, specH);
+
+      specCtx.setLineDash([4, 3]);
+      specCtx.strokeStyle = '#7C8290';
+      specCtx.lineWidth = 1.25;
+      specCtx.beginPath();
+      specCtx.moveTo(x0, 0);
+      specCtx.lineTo(x0, specH);
+      specCtx.stroke();
+
+      specCtx.strokeStyle = '#FF5500';
+      specCtx.lineWidth = 1.5;
+      specCtx.beginPath();
+      specCtx.moveTo(x1, 0);
+      specCtx.lineTo(x1, specH);
+      specCtx.stroke();
+      specCtx.setLineDash([]);
+
+      specCtx.font = '600 10px JetBrains Mono, monospace';
+      specCtx.fillStyle = '#F3F4F6';
+      specCtx.fillText(`F0 · ${(bandCfg.freq0 / 1000).toFixed(1)}k`, x0 + 5, 14);
+      specCtx.fillStyle = '#FF5500';
+      specCtx.fillText(`F1 · ${(bandCfg.freq1 / 1000).toFixed(1)}k`, x1 + 5, 14);
+    };
+
+    if (!active) {
+      drawGridAndMarkers();
+      specCtx.strokeStyle = '#23262E';
+      specCtx.lineWidth = 1.25;
+      specCtx.beginPath();
+      for (let x = 0; x <= width; x += 6) {
+        const y = specH - 22 + Math.sin(x * 0.05) * 1.5;
+        if (x === 0) specCtx.moveTo(x, y);
+        else specCtx.lineTo(x, y);
+      }
+      specCtx.stroke();
+
+      wfCtx.fillStyle = '#08090B';
+      wfCtx.fillRect(0, 0, width, wfH);
+      wfCtx.strokeStyle = '#17191E';
+      wfCtx.beginPath();
+      wfCtx.moveTo(x0, 0);
+      wfCtx.lineTo(x0, wfH);
+      wfCtx.moveTo(x1, 0);
+      wfCtx.lineTo(x1, wfH);
+      wfCtx.stroke();
+      return;
+    }
+
+    // Active lightweight RAF loop throttled to ~20fps (50ms) — zero React re-renders!
+    let rafId = 0;
+    let lastDraw = 0;
+    const grad = specCtx.createLinearGradient(0, 0, 0, specH);
+    grad.addColorStop(0, 'rgba(255, 85, 0, 0.35)');
+    grad.addColorStop(0.65, 'rgba(255, 85, 0, 0.08)');
+    grad.addColorStop(1, 'rgba(255, 85, 0, 0.01)');
+
+    const render = (now: number) => {
+      rafId = requestAnimationFrame(render);
+      if (now - lastDraw < 50) return;
+      lastDraw = now;
+
+      drawGridAndMarkers();
+      const telemetry = telemetryRef.current;
+      if (!telemetry || telemetry.fftData.length === 0) return;
+
       const { fftData, sampleRate, fftSize, noiseFloorDb } = telemetry;
       const binWidthHz = sampleRate / fftSize;
       const minBin = Math.max(0, Math.floor(minHz / binWidthHz));
@@ -158,7 +199,6 @@ export function SpectrumVisualizer({
         }
       }
 
-      // Noise floor dashed line
       const nfY = Math.max(
         4,
         Math.min(specH - 4, ((noiseFloorDb - -20) / (-115 - -20)) * specH)
@@ -172,7 +212,6 @@ export function SpectrumVisualizer({
       specCtx.stroke();
       specCtx.setLineDash([]);
 
-      // Peak hold trace
       specCtx.strokeStyle = 'rgba(124, 130, 144, 0.35)';
       specCtx.lineWidth = 1;
       specCtx.beginPath();
@@ -185,12 +224,6 @@ export function SpectrumVisualizer({
         else specCtx.lineTo(x, y);
       }
       specCtx.stroke();
-
-      // Main live FFT spectrum line + Signal Orange fill
-      const grad = specCtx.createLinearGradient(0, 0, 0, specH);
-      grad.addColorStop(0, 'rgba(255, 85, 0, 0.35)');
-      grad.addColorStop(0.65, 'rgba(255, 85, 0, 0.08)');
-      grad.addColorStop(1, 'rgba(255, 85, 0, 0.01)');
 
       specCtx.beginPath();
       let started = false;
@@ -216,8 +249,7 @@ export function SpectrumVisualizer({
       specCtx.fillStyle = grad;
       specCtx.fill();
 
-      // 2. Scroll Waterfall Spectrogram
-      const scrollStep = 2;
+      // Scroll Waterfall Spectrogram
       wfCtx.drawImage(
         wfCanvas,
         0,
@@ -229,9 +261,6 @@ export function SpectrumVisualizer({
         width,
         wfH - scrollStep
       );
-
-      const rowImage = wfCtx.createImageData(width, scrollStep);
-      const pixels = rowImage.data;
 
       for (let x = 0; x < width; x++) {
         const hz = minHz + (x / width) * hzSpan;
@@ -257,28 +286,11 @@ export function SpectrumVisualizer({
       wfCtx.fillRect(x0, 0, 1, 4);
       wfCtx.fillStyle = 'rgba(255, 85, 0, 0.65)';
       wfCtx.fillRect(x1, 0, 1, 4);
-    } else {
-      specCtx.strokeStyle = '#23262E';
-      specCtx.lineWidth = 1.25;
-      specCtx.beginPath();
-      for (let x = 0; x <= width; x += 6) {
-        const y = specH - 22 + Math.sin(x * 0.05) * 1.5;
-        if (x === 0) specCtx.moveTo(x, y);
-        else specCtx.lineTo(x, y);
-      }
-      specCtx.stroke();
+    };
 
-      wfCtx.fillStyle = '#08090B';
-      wfCtx.fillRect(0, 0, width, wfH);
-      wfCtx.strokeStyle = '#17191E';
-      wfCtx.beginPath();
-      wfCtx.moveTo(x0, 0);
-      wfCtx.lineTo(x0, wfH);
-      wfCtx.moveTo(x1, 0);
-      wfCtx.lineTo(x1, wfH);
-      wfCtx.stroke();
-    }
-  }, [active, band, telemetry]);
+    rafId = requestAnimationFrame(render);
+    return () => cancelAnimationFrame(rafId);
+  }, [active, band, telemetryRef]);
 
   const bandCfg = CARRIER_BANDS[band];
 

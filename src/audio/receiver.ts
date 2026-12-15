@@ -344,7 +344,24 @@ export class FskSymbolDemodulator {
     }
 
     if (count === 0) {
-      return { avgSoft: 0, avgSnr: 0, count: 0 };
+      // Jitter fallback: pick nearest observation within ±0.45 bit periods of window center
+      const center = (startMs + endMs) * 0.5;
+      const maxDist = this.bitDurMs * 0.45;
+      let bestDist = Infinity;
+      let bestObs: SoftObservation | null = null;
+      for (let i = this.observations.length - 1; i >= 0; i--) {
+        const obs = this.observations[i];
+        const dist = Math.abs(obs.t - center);
+        if (dist < bestDist && dist <= maxDist) {
+          bestDist = dist;
+          bestObs = obs;
+        }
+        if (obs.t < center - maxDist) break;
+      }
+      if (!bestObs) {
+        return { avgSoft: 0, avgSnr: 0, count: 0 };
+      }
+      return { avgSoft: bestObs.soft, avgSnr: bestObs.snrDb, count: 1 };
     }
     return {
       avgSoft: softSum / count,
@@ -387,13 +404,13 @@ export class FskSymbolDemodulator {
       const winEnd = bitStart + bitDur * 0.78;
       const stats = this.averageWindow(winStart, winEnd);
 
-      if (stats.count === 0 || stats.avgSnr < this.snrThresholdDb * 0.65) {
+      if (stats.count === 0 || stats.avgSnr < Math.min(this.snrThresholdDb * 0.6, 5)) {
         allBitsMatched = false;
         break;
       }
 
       const signed = expected[k] === 1 ? stats.avgSoft : -stats.avgSoft;
-      if (signed < 2.2) {
+      if (signed < 1.6) {
         allBitsMatched = false;
         break;
       }
@@ -754,7 +771,9 @@ export class AcousticReceiver {
   private processFrame(): void {
     if (!this.running || !this.analyser || !this.audioCtx) return;
 
-    const now = performance.now();
+    // Use Web Audio hardware clock for exact synchronization with OscillatorNode/AnalyserNode
+    const audioNowMs = this.audioCtx.currentTime * 1000;
+    const wallNowMs = performance.now();
     this.analyser.getFloatTimeDomainData(this.timeBuffer);
 
     const bandCfg = CARRIER_BANDS[this.band];
@@ -768,22 +787,24 @@ export class AcousticReceiver {
       sampleRate
     );
 
-    this.demodulator.pushObservation(now, bit0Db, bit1Db, snrDb);
+    const prevState = this.demodulator.getState();
+    this.demodulator.pushObservation(audioNowMs, bit0Db, bit1Db, snrDb);
+    const nextState = this.demodulator.getState();
 
-    // Throttle UI FFT & telemetry callbacks to ~30fps
-    if (now - this.lastTelemetryEmit >= 33) {
-      this.lastTelemetryEmit = now;
+    // Update FFT & telemetry ref at ~20fps (50ms) or immediately on state transitions
+    if (nextState !== prevState || wallNowMs - this.lastTelemetryEmit >= 50) {
+      this.lastTelemetryEmit = wallNowMs;
       this.analyser.getFloatFrequencyData(this.fftBuffer);
 
       const dominantBit: 0 | 1 | null =
-        snrDb >= this.snrThresholdDb && Math.abs(bit1Db - bit0Db) >= 2.2
+        snrDb >= this.snrThresholdDb && Math.abs(bit1Db - bit0Db) >= 1.8
           ? bit1Db > bit0Db
             ? 1
             : 0
           : null;
 
       this.onTelemetry?.({
-        state: this.demodulator.getState(),
+        state: nextState,
         snrDb,
         bit0Db,
         bit1Db,
