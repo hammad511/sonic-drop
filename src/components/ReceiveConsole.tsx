@@ -96,6 +96,11 @@ export function ReceiveConsole({
   };
 
   const processIncomingPacket = async (event: ReceivedPacketEvent) => {
+    // Ignore self-echo packets while Responder is actively broadcasting ECDH_REPLY
+    if (ecdhRef.current.isAutoReplying) {
+      return;
+    }
+
     const { result } = event;
     const pktType = result.flags.packetType;
     const shouldAck =
@@ -489,8 +494,11 @@ export function ReceiveConsole({
             statusMessage={ecdh.statusMessage}
             busy={ecdh.busy}
             listeningForReply={ecdh.listeningForReply}
+            txProgress={ecdh.txProgress}
+            replyTelemetry={ecdh.replyTelemetry}
             onStartHandshake={() => void ecdh.startHandshake()}
             onRebroadcastHandshake={() => void ecdh.rebroadcastHandshake()}
+            onAbortHandshakeTx={ecdh.abortHandshakeTx}
             onConfirmSas={ecdh.confirmSas}
             onAbortMitm={ecdh.abortMitm}
             onDestroySession={ecdh.destroySession}

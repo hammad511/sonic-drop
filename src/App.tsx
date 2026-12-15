@@ -5,8 +5,11 @@ import {
   encodeEcdhReplyFrame,
   parseEcdhHandshakePayload,
 } from './audio/protocol';
-import { AcousticReceiver } from './audio/receiver';
-import { transmitFrameOnce } from './audio/transmitter';
+import { AcousticReceiver, type ReceiverState } from './audio/receiver';
+import {
+  transmitFrameOnce,
+  type TransmitProgress,
+} from './audio/transmitter';
 import { CalibrationModal } from './components/CalibrationModal';
 import {
   HeaderTelemetryBar,
@@ -15,11 +18,18 @@ import {
 import { LoopbackLab } from './components/LoopbackLab';
 import { ProtocolDocsTab } from './components/ProtocolDocsTab';
 import { ReceiveConsole } from './components/ReceiveConsole';
-import { TransmitConsole } from './components/TransmitConsole';
+import { TransmitConsole, type SessionMode } from './components/TransmitConsole';
 import {
   EcdhSession,
   type EcdhSessionSnapshot,
 } from './crypto/ecdhSession';
+
+export interface ReplyListenerTelemetry {
+  state: ReceiverState;
+  snrDb: number;
+  decodedBitCount: number;
+  expectedTotalBits: number;
+}
 
 export interface EcdhController {
   sessionRef: React.RefObject<EcdhSession | null>;
@@ -27,9 +37,13 @@ export interface EcdhController {
   statusMessage: string | null;
   busy: boolean;
   listeningForReply: boolean;
+  txProgress: TransmitProgress | null;
+  replyTelemetry: ReplyListenerTelemetry | null;
+  isAutoReplying: boolean;
   syncSnapshot: () => void;
   startHandshake: () => Promise<void>;
   rebroadcastHandshake: () => Promise<void>;
+  abortHandshakeTx: () => void;
   confirmSas: () => void;
   abortMitm: () => void;
   destroySession: () => void;
@@ -39,6 +53,7 @@ export interface EcdhController {
 
 export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('transmit');
+  const [sessionMode, setSessionMode] = useState<SessionMode>('broadcast');
   const [band, setBand] = useState<CarrierBandId>('audible');
   const [speed, setSpeed] = useState<SymbolSpeedId>('standard');
   const [sampleRate, setSampleRate] = useState<number>(48000);
@@ -49,11 +64,18 @@ export function App() {
   // Shared in-memory X25519 ECDH session state (strictly RAM-only)
   const sessionRef = useRef<EcdhSession | null>(null);
   const replyReceiverRef = useRef<AcousticReceiver | null>(null);
+  const handshakeAbortRef = useRef<AbortController | null>(null);
+  const lastReplyTelemetryAt = useRef<number>(0);
+
   const [sessionSnapshot, setSessionSnapshot] =
     useState<EcdhSessionSnapshot | null>(null);
   const [ecdhStatusMsg, setEcdhStatusMsg] = useState<string | null>(null);
   const [ecdhBusy, setEcdhBusy] = useState(false);
+  const [isAutoReplying, setIsAutoReplying] = useState(false);
   const [listeningForReply, setListeningForReply] = useState(false);
+  const [ecdhTxProgress, setEcdhTxProgress] = useState<TransmitProgress | null>(null);
+  const [replyTelemetry, setReplyTelemetry] =
+    useState<ReplyListenerTelemetry | null>(null);
 
   const bandRef = useRef(band);
   bandRef.current = band;
@@ -64,6 +86,7 @@ export function App() {
     replyReceiverRef.current?.stop();
     replyReceiverRef.current = null;
     setListeningForReply(false);
+    setReplyTelemetry(null);
   }, []);
 
   const syncSnapshot = useCallback(() => {
@@ -90,9 +113,17 @@ export function App() {
     replyReceiverRef.current?.updateConfig(band, speed);
   }, [band, speed]);
 
+  // Stop background reply listener if user switches to Receive tab (avoid dual mic conflict)
+  useEffect(() => {
+    if (activeTab === 'receive') {
+      stopReplyListener();
+    }
+  }, [activeTab, stopReplyListener]);
+
   // Zeroize in-memory ECDH keys cleanly on unmount
   useEffect(() => {
     return () => {
+      handshakeAbortRef.current?.abort();
       replyReceiverRef.current?.stop();
       sessionRef.current?.destroySession();
     };
@@ -127,7 +158,19 @@ export function App() {
     const receiver = new AcousticReceiver({
       band: bandRef.current,
       speed: speedRef.current,
-      snrThresholdDb: 8,
+      snrThresholdDb: 7,
+      onTelemetry: (t) => {
+        const now = performance.now();
+        if (now - lastReplyTelemetryAt.current >= 150 || t.state === 'DECODING') {
+          lastReplyTelemetryAt.current = now;
+          setReplyTelemetry({
+            state: t.state,
+            snrDb: t.snrDb,
+            decodedBitCount: t.decodedBitCount,
+            expectedTotalBits: t.expectedTotalBits,
+          });
+        }
+      },
       onPacket: (event) => {
         if (!event.result.valid) return;
         if (event.result.flags.packetType === 'ecdh_reply') {
@@ -144,19 +187,50 @@ export function App() {
       setSampleRate(rate);
       setListeningForReply(true);
     } catch {
-      // Mic might be unavailable or already used on Receive tab; stay non-fatal
       receiver.stop();
       setListeningForReply(false);
+      setEcdhStatusMsg(
+        'Microphone unavailable for auto-reply listener — switch to Receive tab to capture ECDH_REPLY.'
+      );
     }
   }, [handleIncomingReply, stopReplyListener]);
 
+  const abortHandshakeTx = useCallback(() => {
+    handshakeAbortRef.current?.abort();
+    handshakeAbortRef.current = null;
+    setEcdhTxProgress(null);
+    setEcdhBusy(false);
+    setIsTransmitting(false);
+    setIsAutoReplying(false);
+  }, []);
+
   const startHandshake = useCallback(async () => {
+    handshakeAbortRef.current?.abort();
     stopReplyListener();
     sessionRef.current?.destroySession();
     setEcdhBusy(true);
-    setEcdhStatusMsg('Generating ephemeral X25519 keypair & broadcasting ECDH_INIT...');
+    setEcdhTxProgress(null);
+    setEcdhStatusMsg('Requesting microphone permission & generating ephemeral X25519 keypair...');
+
+    const controller = new AbortController();
+    handshakeAbortRef.current = controller;
 
     try {
+      // Pre-warm mic permission right on user click so turnaround after ECDH_INIT is instant
+      try {
+        const permStream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          video: false,
+        });
+        permStream.getTracks().forEach((t) => t.stop());
+      } catch {
+        // Non-fatal: continue broadcasting ECDH_INIT even if mic denied
+      }
+
       const session = await EcdhSession.createInitiator();
       sessionRef.current = session;
       syncSnapshot();
@@ -166,32 +240,49 @@ export function App() {
         session.getSessionId()
       );
 
+      setEcdhStatusMsg(
+        `Broadcasting ECDH_INIT (SID 0x${session.getSnapshot().sessionIdHex}, 76 B)...`
+      );
       setIsTransmitting(true);
       await transmitFrameOnce(initFrame, {
         band: bandRef.current,
         speed: speedRef.current,
         volume: 0.78,
+        signal: controller.signal,
+        onProgress: (p) => setEcdhTxProgress(p),
       });
       setIsTransmitting(false);
+      setEcdhTxProgress(null);
 
       setEcdhStatusMsg(
-        `ECDH_INIT broadcast complete (SID 0x${session.getSnapshot().sessionIdHex}). Awaiting Responder ECDH_REPLY...`
+        `ECDH_INIT broadcast complete (SID 0x${session.getSnapshot().sessionIdHex}). Listening for Responder ECDH_REPLY...`
       );
       await startReplyListener();
     } catch (err) {
       setIsTransmitting(false);
-      setEcdhStatusMsg(
-        err instanceof Error ? err.message : 'Failed to start X25519 handshake.'
-      );
+      setEcdhTxProgress(null);
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setEcdhStatusMsg(
+          err instanceof Error ? err.message : 'Failed to start X25519 handshake.'
+        );
+      } else {
+        setEcdhStatusMsg('Handshake broadcast aborted.');
+      }
     } finally {
       setEcdhBusy(false);
+      handshakeAbortRef.current = null;
     }
   }, [startReplyListener, stopReplyListener, syncSnapshot]);
 
   const rebroadcastHandshake = useCallback(async () => {
     const current = sessionRef.current;
     if (!current) return;
+    handshakeAbortRef.current?.abort();
+    const controller = new AbortController();
+    handshakeAbortRef.current = controller;
+
     setEcdhBusy(true);
+    setEcdhTxProgress(null);
     try {
       const frame =
         current.role === 'initiator'
@@ -200,14 +291,21 @@ export function App() {
 
       if (current.role === 'initiator') {
         stopReplyListener();
+      } else {
+        setIsAutoReplying(true);
       }
+
       setIsTransmitting(true);
       await transmitFrameOnce(frame, {
         band: bandRef.current,
         speed: speedRef.current,
         volume: 0.78,
+        signal: controller.signal,
+        onProgress: (p) => setEcdhTxProgress(p),
       });
       setIsTransmitting(false);
+      setIsAutoReplying(false);
+      setEcdhTxProgress(null);
 
       if (current.role === 'initiator') {
         setEcdhStatusMsg('Re-broadcasted ECDH_INIT. Listening for ECDH_REPLY...');
@@ -217,19 +315,31 @@ export function App() {
       }
     } catch (err) {
       setIsTransmitting(false);
-      setEcdhStatusMsg(
-        err instanceof Error ? err.message : 'Re-broadcast failed.'
-      );
+      setIsAutoReplying(false);
+      setEcdhTxProgress(null);
+      if (!(err instanceof DOMException && err.name === 'AbortError')) {
+        setEcdhStatusMsg(
+          err instanceof Error ? err.message : 'Re-broadcast failed.'
+        );
+      }
     } finally {
       setEcdhBusy(false);
+      handshakeAbortRef.current = null;
     }
   }, [startReplyListener, stopReplyListener]);
 
   const handleIncomingInit = useCallback(
     async (pubKey32: Uint8Array, sessionId4: Uint8Array) => {
+      handshakeAbortRef.current?.abort();
       stopReplyListener();
       sessionRef.current?.destroySession();
+
+      const controller = new AbortController();
+      handshakeAbortRef.current = controller;
       setEcdhBusy(true);
+      setIsAutoReplying(true);
+      setEcdhTxProgress(null);
+
       try {
         const responder = await EcdhSession.createResponder(pubKey32, sessionId4);
         sessionRef.current = responder;
@@ -237,11 +347,13 @@ export function App() {
 
         const snap = responder.getSnapshot();
         setEcdhStatusMsg(
-          `Received ECDH_INIT (SID 0x${snap.sessionIdHex}). Auto-broadcasting ECDH_REPLY...`
+          `Received ECDH_INIT (SID 0x${snap.sessionIdHex}). Waiting 1.2s for Initiator mic turnaround, then broadcasting ECDH_REPLY...`
         );
 
-        // Brief acoustic turnaround pause so Initiator switches to listen cleanly
-        await new Promise((r) => window.setTimeout(r, 260));
+        // 1.2s turnaround pause guarantees Initiator's mic is open and settled before ECDH_REPLY starts
+        await new Promise((r) => window.setTimeout(r, 1200));
+        if (controller.signal.aborted) return;
+
         const replyFrame = encodeEcdhReplyFrame(
           responder.getOwnPublicKeyRaw(),
           responder.getSessionId()
@@ -251,19 +363,30 @@ export function App() {
           band: bandRef.current,
           speed: speedRef.current,
           volume: 0.78,
+          signal: controller.signal,
+          onProgress: (p) => setEcdhTxProgress(p),
         });
         setIsTransmitting(false);
+        setEcdhTxProgress(null);
+
+        // Brief acoustic echo tail settle before unmuting Responder's receiver
+        await new Promise((r) => window.setTimeout(r, 350));
 
         setEcdhStatusMsg(
           `ECDH_REPLY sent — verify 4-Emoji SAS (${snap.sas?.formatted ?? ''}) with Initiator.`
         );
       } catch (err) {
         setIsTransmitting(false);
-        setEcdhStatusMsg(
-          err instanceof Error ? err.message : 'Responder handshake failed.'
-        );
+        setEcdhTxProgress(null);
+        if (!(err instanceof DOMException && err.name === 'AbortError')) {
+          setEcdhStatusMsg(
+            err instanceof Error ? err.message : 'Responder handshake failed.'
+          );
+        }
       } finally {
         setEcdhBusy(false);
+        setIsAutoReplying(false);
+        handshakeAbortRef.current = null;
       }
     },
     [stopReplyListener, syncSnapshot]
@@ -280,6 +403,7 @@ export function App() {
   }, [syncSnapshot]);
 
   const abortMitm = useCallback(() => {
+    handshakeAbortRef.current?.abort();
     stopReplyListener();
     sessionRef.current?.abortMitm();
     syncSnapshot();
@@ -289,10 +413,12 @@ export function App() {
   }, [stopReplyListener, syncSnapshot]);
 
   const destroySession = useCallback(() => {
+    handshakeAbortRef.current?.abort();
     stopReplyListener();
     sessionRef.current?.destroySession();
     sessionRef.current = null;
     setSessionSnapshot(null);
+    setEcdhTxProgress(null);
     setEcdhStatusMsg('Session ended — ephemeral X25519 keys wiped from memory.');
   }, [stopReplyListener]);
 
@@ -302,9 +428,13 @@ export function App() {
     statusMessage: ecdhStatusMsg,
     busy: ecdhBusy,
     listeningForReply,
+    txProgress: ecdhTxProgress,
+    replyTelemetry,
+    isAutoReplying,
     syncSnapshot,
     startHandshake,
     rebroadcastHandshake,
+    abortHandshakeTx,
     confirmSas,
     abortMitm,
     destroySession,
@@ -332,6 +462,8 @@ export function App() {
           <TransmitConsole
             band={band}
             speed={speed}
+            sessionMode={sessionMode}
+            onSessionModeChange={setSessionMode}
             onTransmitStateChange={setIsTransmitting}
             ecdh={ecdhController}
           />

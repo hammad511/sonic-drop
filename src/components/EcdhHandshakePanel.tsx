@@ -7,8 +7,11 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
+  Square,
   Trash2,
 } from 'lucide-react';
+import type { ReplyListenerTelemetry } from '../App';
+import type { TransmitProgress } from '../audio/transmitter';
 import type { EcdhSessionSnapshot } from '../crypto/ecdhSession';
 
 interface EcdhHandshakePanelProps {
@@ -16,8 +19,11 @@ interface EcdhHandshakePanelProps {
   statusMessage: string | null;
   busy: boolean;
   listeningForReply: boolean;
+  txProgress: TransmitProgress | null;
+  replyTelemetry: ReplyListenerTelemetry | null;
   onStartHandshake: () => void;
   onRebroadcastHandshake: () => void;
+  onAbortHandshakeTx: () => void;
   onConfirmSas: () => void;
   onAbortMitm: () => void;
   onDestroySession: () => void;
@@ -29,8 +35,11 @@ export function EcdhHandshakePanel({
   statusMessage,
   busy,
   listeningForReply,
+  txProgress,
+  replyTelemetry,
   onStartHandshake,
   onRebroadcastHandshake,
+  onAbortHandshakeTx,
   onConfirmSas,
   onAbortMitm,
   onDestroySession,
@@ -82,6 +91,37 @@ export function EcdhHandshakePanel({
         </div>
       </div>
 
+      {/* Live Key-Exchange Broadcast Progress Bar */}
+      {txProgress && (
+        <div className="space-y-1.5 rounded-[5px] border border-[#FF5500]/50 bg-[#FF5500]/10 p-2.5 font-mono text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-semibold text-[#FF5500]">
+              TRANSMITTING HANDSHAKE KEY · {Math.round(txProgress.progress * 100)}%
+            </span>
+            <div className="flex items-center gap-2">
+              <span className="text-[#F3F4F6]">
+                {txProgress.bitIndex + 1}/{txProgress.totalBits} BITS ·{' '}
+                {(txProgress.currentFreqHz / 1000).toFixed(1)} kHz
+              </span>
+              <button
+                type="button"
+                onClick={onAbortHandshakeTx}
+                className="inline-flex items-center gap-1 rounded-[3px] border border-[#EF4444]/60 bg-[#EF4444]/15 px-2 py-0.5 text-[10px] font-semibold text-[#EF4444] hover:bg-[#EF4444]/25"
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                Abort
+              </button>
+            </div>
+          </div>
+          <div className="h-2 overflow-hidden rounded-[2px] bg-[#08090B]">
+            <div
+              className="h-full bg-[#FF5500] transition-all duration-100"
+              style={{ width: `${Math.round(txProgress.progress * 100)}%` }}
+            />
+          </div>
+        </div>
+      )}
+
       {/* MITM ABORT ALERT */}
       {status === 'ABORTED_MITM' && (
         <div className="space-y-2.5 rounded-[5px] border border-[#EF4444]/60 bg-[#EF4444]/10 p-3">
@@ -118,8 +158,8 @@ export function EcdhHandshakePanel({
               </div>
               <p className="mt-0.5 text-xs text-[#7C8290]">
                 {status === 'AWAITING_PEER'
-                  ? 'Ephemeral 32B X25519 key generated. Waiting for Responder ECDH_REPLY over acoustic channel...'
-                  : 'Generate an ephemeral in-memory X25519 keypair and broadcast ECDH_INIT (32B pubkey + 4B session ID).'}
+                  ? 'Ephemeral 32B X25519 key generated. Keep Responder on Receive tab (same band & baud rate) — it auto-replies with ECDH_REPLY.'
+                  : 'First start Receiver on Device B, then click Start Secure Handshake here to broadcast ECDH_INIT (32B pubkey + 4B session ID).'}
               </p>
             </div>
           </div>
@@ -136,6 +176,22 @@ export function EcdhHandshakePanel({
                   {snapshot.ownPublicKeyHex.slice(0, 16)}…
                 </span>
               </div>
+            </div>
+          )}
+
+          {/* Live Reply Listener Telemetry Strip */}
+          {listeningForReply && replyTelemetry && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#23262E] bg-[#111215] px-2.5 py-1.5 font-mono text-[10px]">
+              <span className="inline-flex items-center gap-1.5 text-[#FF5500]">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#FF5500]" />
+                REPLY RX: {replyTelemetry.state}
+              </span>
+              <span className="text-[#F3F4F6]">
+                SNR {replyTelemetry.snrDb.toFixed(1)} dB
+                {replyTelemetry.expectedTotalBits > 0
+                  ? ` · ${replyTelemetry.decodedBitCount}/${replyTelemetry.expectedTotalBits} bits`
+                  : ''}
+              </span>
             </div>
           )}
 
@@ -159,12 +215,6 @@ export function EcdhHandshakePanel({
                   <Trash2 className="h-3.5 w-3.5" />
                   Cancel
                 </button>
-                {listeningForReply && (
-                  <span className="inline-flex items-center gap-1.5 font-mono text-[10px] text-[#FF5500]">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[#FF5500]" />
-                    Listening for ECDH_REPLY
-                  </span>
-                )}
               </>
             ) : (
               !compact && (
@@ -200,7 +250,6 @@ export function EcdhHandshakePanel({
             </span>
           </div>
 
-          {/* 4-Emoji SAS Verification Badge */}
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
             {snapshot.sas.emojis.map((entry, idx) => (
               <div
@@ -242,7 +291,7 @@ export function EcdhHandshakePanel({
                 className="inline-flex items-center gap-1.5 rounded-[5px] border border-[#23262E] bg-[#17191E] px-2.5 py-2 font-mono text-[11px] text-[#7C8290] hover:text-[#F3F4F6]"
               >
                 <Radio className="h-3 w-3" />
-                Re-Send Reply
+                {busy ? 'Sending...' : 'Re-Send Reply'}
               </button>
             )}
           </div>
@@ -294,7 +343,6 @@ export function EcdhHandshakePanel({
         </div>
       )}
 
-      {/* Optional live status notice */}
       {statusMessage && (
         <div className="border-t border-[#23262E] pt-2 font-mono text-[10px] text-[#7C8290]">
           {statusMessage}

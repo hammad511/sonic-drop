@@ -51,11 +51,13 @@ import { EcdhHandshakePanel } from './EcdhHandshakePanel';
 interface TransmitConsoleProps {
   band: CarrierBandId;
   speed: SymbolSpeedId;
+  sessionMode: SessionMode;
+  onSessionModeChange: (mode: SessionMode) => void;
   onTransmitStateChange: (active: boolean) => void;
   ecdh: EcdhController;
 }
 
-type SessionMode = 'broadcast' | 'e2ee';
+export type SessionMode = 'broadcast' | 'e2ee';
 
 const PAYLOAD_TYPES: readonly { id: PayloadKind; label: string }[] = [
   { id: 'text', label: 'Text' },
@@ -168,10 +170,11 @@ const UNDERLINE_BY_CATEGORY: Record<FrameFieldCategory, string> = {
 export function TransmitConsole({
   band,
   speed,
+  sessionMode,
+  onSessionModeChange,
   onTransmitStateChange,
   ecdh,
 }: TransmitConsoleProps) {
-  const [sessionMode, setSessionMode] = useState<SessionMode>('broadcast');
   const [payloadKind, setPayloadKind] = useState<PayloadKind>('url');
   const [textInput, setTextInput] = useState(
     'https://github.com/hammad511/sonic-drop'
@@ -595,7 +598,7 @@ export function TransmitConsole({
                 type="button"
                 role="radio"
                 aria-checked={sessionMode === 'broadcast'}
-                onClick={() => setSessionMode('broadcast')}
+                onClick={() => onSessionModeChange('broadcast')}
                 className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
                   sessionMode === 'broadcast'
                     ? 'bg-[#17191E] text-[#F3F4F6] ring-1 ring-[#363B47]'
@@ -609,7 +612,7 @@ export function TransmitConsole({
                 type="button"
                 role="radio"
                 aria-checked={sessionMode === 'e2ee'}
-                onClick={() => setSessionMode('e2ee')}
+                onClick={() => onSessionModeChange('e2ee')}
                 className={`inline-flex items-center gap-1.5 rounded-[4px] px-3 py-1.5 font-mono text-[11px] font-semibold transition-colors ${
                   sessionMode === 'e2ee'
                     ? 'bg-[#FF5500] text-[#0A0B0D]'
@@ -635,8 +638,11 @@ export function TransmitConsole({
               statusMessage={ecdh.statusMessage}
               busy={ecdh.busy}
               listeningForReply={ecdh.listeningForReply}
+              txProgress={ecdh.txProgress}
+              replyTelemetry={ecdh.replyTelemetry}
               onStartHandshake={() => void ecdh.startHandshake()}
               onRebroadcastHandshake={() => void ecdh.rebroadcastHandshake()}
+              onAbortHandshakeTx={ecdh.abortHandshakeTx}
               onConfirmSas={ecdh.confirmSas}
               onAbortMitm={ecdh.abortMitm}
               onDestroySession={ecdh.destroySession}
