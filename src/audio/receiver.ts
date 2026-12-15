@@ -120,8 +120,7 @@ for (let i = 0; i < GOERTZEL_WINDOW_SIZE; i++) {
 
 /**
  * Exact Hann-windowed Goertzel power detector (dBFS) over the most recent
- * `GOERTZEL_WINDOW_SIZE` PCM samples. Provides ~10.7 ms time resolution with
- * zero FFT bin-quantization loss and -31.5 dB sidelobe suppression.
+ * `GOERTZEL_WINDOW_SIZE` PCM samples.
  */
 export function measureGoertzelDb(
   pcmSamples: Float32Array,
@@ -145,7 +144,6 @@ export function measureGoertzelDb(
   }
 
   const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-  // Normalize by coherent Hann window gain (0.5 * n / 2)^2 = (n / 4)^2
   const normScale = (n * 0.25) * (n * 0.25);
   const normalizedPower = Math.max(power / normScale, 1e-14);
   return 10 * Math.log10(normalizedPower);
@@ -164,7 +162,6 @@ export function measureBandPowerFromPcm(
   const bit0Db = measureGoertzelDb(pcmSamples, freq0Hz, sampleRate);
   const bit1Db = measureGoertzelDb(pcmSamples, freq1Hz, sampleRate);
 
-  // Sample 4 adjacent off-carrier reference frequencies for robust local noise-floor estimation
   const lowFreq = Math.min(freq0Hz, freq1Hz);
   const highFreq = Math.max(freq0Hz, freq1Hz);
   const refFreqs = [
@@ -186,7 +183,8 @@ export function measureBandPowerFromPcm(
 
 interface SoftObservation {
   t: number; // timestamp in ms
-  soft: number; // bit1Db - bit0Db clamped to [-24, 24]
+  bit0Db: number;
+  bit1Db: number;
   snrDb: number;
 }
 
@@ -200,9 +198,10 @@ export interface DemodulatorFrameCallback {
 
 /**
  * Pure, testable soft-decision FSK symbol synchronizer with:
+ * - Automatic Per-Carrier Channel Equalization (cancels up to ±28 dB speaker/mic tilt!)
  * - Peak-tracked 8-bit matched-filter preamble correlator (0xAB = 10101011)
- * - Center-60% matched-filter integration per symbol (rejects transition ramps & echoes)
- * - Zero-crossing proportional clock-drift recovery
+ * - Late-center [32%..86%] echo-rejecting matched-filter bit integration
+ * - Echo-safe bounded proportional clock-drift tracking
  */
 export class FskSymbolDemodulator {
   private bitDurMs: number;
@@ -216,11 +215,13 @@ export class FskSymbolDemodulator {
   // Preamble peak-tracking state
   private bestPreambleScore = -Infinity;
   private bestPreambleEndMs = 0;
+  private bestPreambleEqDb = 0;
 
   // Active frame decoding state
   private frameStartMs = 0;
-  private dataOriginMs = 0; // Exact timestamp where Bit 0 of Flags begins
-  private nextDataBitIdx = 0; // 0 = first bit after 8-bit preamble
+  private dataOriginMs = 0;
+  private lockedEqOffsetDb = 0; // Equalizer bias: (mean bit1Db on 1s) - (mean bit0Db on 0s)
+  private nextDataBitIdx = 0;
   private decodedBits: number[] = [];
   private recentBits: number[] = [];
   private expectedTotalBits = 0;
@@ -257,8 +258,10 @@ export class FskSymbolDemodulator {
     this.observations = [];
     this.bestPreambleScore = -Infinity;
     this.bestPreambleEndMs = 0;
+    this.bestPreambleEqDb = 0;
     this.frameStartMs = 0;
     this.dataOriginMs = 0;
+    this.lockedEqOffsetDb = 0;
     this.nextDataBitIdx = 0;
     this.decodedBits = [];
     this.expectedTotalBits = 0;
@@ -297,17 +300,14 @@ export class FskSymbolDemodulator {
     bit1Db: number,
     snrDb: number
   ): void {
-    const soft = Math.max(-24, Math.min(24, bit1Db - bit0Db));
-    this.observations.push({ t: nowMs, soft, snrDb });
+    this.observations.push({ t: nowMs, bit0Db, bit1Db, snrDb });
 
-    // Retain ~12 bit periods of rolling soft history
-    const retentionMs = Math.max(1400, this.bitDurMs * 13);
+    const retentionMs = Math.max(1500, this.bitDurMs * 13);
     const cutoff = nowMs - retentionMs;
     while (this.observations.length > 0 && this.observations[0].t < cutoff) {
       this.observations.shift();
     }
 
-    // Clear VERIFIED / CRC_ERROR latch after 1.5s
     if (
       (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') &&
       nowMs >= this.stateFlashUntil
@@ -326,11 +326,12 @@ export class FskSymbolDemodulator {
     }
   }
 
-  private averageWindow(
+  private averageWindowRaw(
     startMs: number,
     endMs: number
-  ): { avgSoft: number; avgSnr: number; count: number } {
-    let softSum = 0;
+  ): { avg0: number; avg1: number; avgSnr: number; count: number } {
+    let sum0 = 0;
+    let sum1 = 0;
     let snrSum = 0;
     let count = 0;
 
@@ -338,13 +339,13 @@ export class FskSymbolDemodulator {
       const obs = this.observations[i];
       if (obs.t > endMs) continue;
       if (obs.t < startMs) break;
-      softSum += obs.soft;
+      sum0 += obs.bit0Db;
+      sum1 += obs.bit1Db;
       snrSum += obs.snrDb;
       count++;
     }
 
     if (count === 0) {
-      // Jitter fallback: pick nearest observation within ±0.45 bit periods of window center
       const center = (startMs + endMs) * 0.5;
       const maxDist = this.bitDurMs * 0.45;
       let bestDist = Infinity;
@@ -359,20 +360,27 @@ export class FskSymbolDemodulator {
         if (obs.t < center - maxDist) break;
       }
       if (!bestObs) {
-        return { avgSoft: 0, avgSnr: 0, count: 0 };
+        return { avg0: -120, avg1: -120, avgSnr: 0, count: 0 };
       }
-      return { avgSoft: bestObs.soft, avgSnr: bestObs.snrDb, count: 1 };
+      return {
+        avg0: bestObs.bit0Db,
+        avg1: bestObs.bit1Db,
+        avgSnr: bestObs.snrDb,
+        count: 1,
+      };
     }
+
     return {
-      avgSoft: softSum / count,
+      avg0: sum0 / count,
+      avg1: sum1 / count,
       avgSnr: snrSum / count,
       count,
     };
   }
 
   /**
-   * Evaluates soft matched-filter correlation against the 8-bit 0xAB (10101011) preamble
-   * and locks onto the exact correlation peak timestamp.
+   * Evaluates per-carrier equalized matched-filter correlation against the 8-bit
+   * 0xAB (10101011) preamble, cancelling speaker/mic frequency tilt up to ±28 dB.
    */
   private evaluatePreambleSearch(nowMs: number, currentSnrDb: number): void {
     const bitDur = this.bitDurMs;
@@ -384,7 +392,6 @@ export class FskSymbolDemodulator {
       this.state = 'IDLE';
     }
 
-    // Candidate preamble end is slightly behind `nowMs` so center-60% of bit 7 is complete
     const candidateEnd = nowMs - bitDur * 0.12;
     const earliestNeeded = candidateEnd - 8 * bitDur;
     if (
@@ -394,39 +401,85 @@ export class FskSymbolDemodulator {
       return;
     }
 
-    let allBitsMatched = true;
-    let score = 0;
+    // 1. Collect raw F0/F1 averages for each of the 8 candidate preamble bits (late-center [30%..85%])
+    const bitStats: { avg0: number; avg1: number; avgSnr: number; count: number }[] = [];
+    let ones1Sum = 0;
+    let onesCount = 0;
+    let zeros0Sum = 0;
+    let zerosCount = 0;
     let totalSnr = 0;
 
     for (let k = 0; k < 8; k++) {
       const bitStart = candidateEnd - (8 - k) * bitDur;
-      const winStart = bitStart + bitDur * 0.22;
-      const winEnd = bitStart + bitDur * 0.78;
-      const stats = this.averageWindow(winStart, winEnd);
-
-      if (stats.count === 0 || stats.avgSnr < Math.min(this.snrThresholdDb * 0.6, 5)) {
-        allBitsMatched = false;
+      const stats = this.averageWindowRaw(
+        bitStart + bitDur * 0.3,
+        bitStart + bitDur * 0.85
+      );
+      if (stats.count === 0 || stats.avgSnr < Math.min(this.snrThresholdDb * 0.55, 4.5)) {
+        bitStats.length = 0;
         break;
       }
-
-      const signed = expected[k] === 1 ? stats.avgSoft : -stats.avgSoft;
-      if (signed < 1.6) {
-        allBitsMatched = false;
-        break;
-      }
-
-      score += signed;
+      bitStats.push(stats);
       totalSnr += stats.avgSnr;
+      if (expected[k] === 1) {
+        ones1Sum += stats.avg1;
+        onesCount++;
+      } else {
+        zeros0Sum += stats.avg0;
+        zerosCount++;
+      }
+    }
+
+    let allBitsMatched = false;
+    let score = 0;
+    let candidateEqDb = 0;
+
+    if (bitStats.length === 8 && onesCount > 0 && zerosCount > 0) {
+      // Compute automatic per-carrier gain tilt offset (clamped to ±28 dB)
+      const meanActive1 = ones1Sum / onesCount;
+      const meanActive0 = zeros0Sum / zerosCount;
+      candidateEqDb = Math.max(-28, Math.min(28, meanActive1 - meanActive0));
+
+      // Verify every single preamble bit matches cleanly AFTER equalization
+      allBitsMatched = true;
+      for (let k = 0; k < 8; k++) {
+        const eqSoft = Math.max(
+          -24,
+          Math.min(24, bitStats[k].avg1 - bitStats[k].avg0 - candidateEqDb)
+        );
+        const signed = expected[k] === 1 ? eqSoft : -eqSoft;
+        if (signed < 2.2) {
+          allBitsMatched = false;
+          break;
+        }
+        score += signed;
+      }
+
+      // Bonus discrimination: verify the F0 carrier actually rose during 0-bits vs 1-bits
+      // and F1 carrier actually rose during 1-bits vs 0-bits (prevents constant-tone false locks)
+      if (allBitsMatched) {
+        let ones0Sum = 0;
+        let zeros1Sum = 0;
+        for (let k = 0; k < 8; k++) {
+          if (expected[k] === 1) ones0Sum += bitStats[k].avg0;
+          else zeros1Sum += bitStats[k].avg1;
+        }
+        const f1Contrast = meanActive1 - zeros1Sum / zerosCount;
+        const f0Contrast = meanActive0 - ones0Sum / onesCount;
+        if (f1Contrast < 3.0 || f0Contrast < 3.0) {
+          allBitsMatched = false;
+        }
+      }
     }
 
     if (allBitsMatched) {
       if (score >= this.bestPreambleScore) {
         this.bestPreambleScore = score;
         this.bestPreambleEndMs = candidateEnd;
+        this.bestPreambleEqDb = candidateEqDb;
       }
     }
 
-    // Once we have seen a valid preamble correlation and passed its peak by ~0.35 bit periods, lock!
     if (
       this.bestPreambleScore > -Infinity &&
       (nowMs - this.bestPreambleEndMs >= bitDur * 0.42 ||
@@ -435,9 +488,10 @@ export class FskSymbolDemodulator {
       this.state = 'DECODING';
       this.frameStartMs = this.bestPreambleEndMs - 8 * bitDur;
       this.dataOriginMs = this.bestPreambleEndMs;
+      this.lockedEqOffsetDb = this.bestPreambleEqDb;
       this.nextDataBitIdx = 0;
       this.decodedBits = [...PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS];
-      this.expectedTotalBits = 32; // Header (24) + CRC (8) until Length byte arrives
+      this.expectedTotalBits = 32;
       this.snrSum = totalSnr > 0 ? totalSnr : currentSnrDb * 8;
       this.snrCount = 8;
       this.consecutiveLowSnrBits = 0;
@@ -449,8 +503,8 @@ export class FskSymbolDemodulator {
 
       this.bestPreambleScore = -Infinity;
       this.bestPreambleEndMs = 0;
+      this.bestPreambleEqDb = 0;
 
-      // Immediately process any data bits that already elapsed during peak confirmation
       this.decodeAvailableBits(nowMs);
     }
   }
@@ -460,20 +514,21 @@ export class FskSymbolDemodulator {
 
     while (this.state === 'DECODING') {
       const bitStart = this.dataOriginMs + this.nextDataBitIdx * bitDur;
-      const readyTime = bitStart + bitDur * 0.85;
+      const readyTime = bitStart + bitDur * 0.9;
       if (nowMs < readyTime) {
         break;
       }
 
-      // Integrate over the center 60% of the symbol window (avoids 4ms ramp edges & echo smear)
-      const winStart = bitStart + bitDur * 0.2;
-      const winEnd = bitStart + bitDur * 0.8;
-      const stats = this.averageWindow(winStart, winEnd);
+      // Late-center [35%..88%] integration skips transition ramps AND room echo tails
+      const stats = this.averageWindowRaw(
+        bitStart + bitDur * 0.35,
+        bitStart + bitDur * 0.88
+      );
 
-      const bit: 0 | 1 = stats.avgSoft >= 0 ? 1 : 0;
+      const eqSoft = stats.avg1 - stats.avg0 - this.lockedEqOffsetDb;
+      const bit: 0 | 1 = eqSoft >= 0 ? 1 : 0;
 
-      // Dropout protection if transmitter stopped mid-frame
-      if (stats.avgSnr < Math.max(2.5, this.snrThresholdDb * 0.35)) {
+      if (stats.avgSnr < Math.max(2.0, this.snrThresholdDb * 0.3)) {
         this.consecutiveLowSnrBits++;
         if (this.consecutiveLowSnrBits >= 8) {
           this.reset();
@@ -483,14 +538,14 @@ export class FskSymbolDemodulator {
         this.consecutiveLowSnrBits = 0;
       }
 
-      // Proportional zero-crossing clock-drift tracking on 0 <-> 1 transitions
+      // Gentle, echo-safe bounded clock tracking (modern audio crystals drift < 50 ppm)
       const prevBit = this.decodedBits[this.decodedBits.length - 1];
       if (prevBit !== undefined && bit !== prevBit) {
         const edgeError = this.findZeroCrossingError(bitStart);
-        if (edgeError !== null && Math.abs(edgeError) <= bitDur * 0.32) {
+        if (edgeError !== null && Math.abs(edgeError) <= bitDur * 0.22) {
           const nudge = Math.max(
-            -bitDur * 0.12,
-            Math.min(bitDur * 0.12, edgeError * 0.32)
+            -bitDur * 0.04,
+            Math.min(bitDur * 0.04, edgeError * 0.14)
           );
           this.dataOriginMs += nudge;
           this.clockDriftMs = edgeError;
@@ -503,7 +558,6 @@ export class FskSymbolDemodulator {
       this.snrCount++;
       this.nextDataBitIdx++;
 
-      // After Preamble (8) + Flags (8) + Length (8) = 24 bits, compute exact total frame bits
       if (this.decodedBits.length === 24) {
         const headerBytes = bitsToBytes(this.decodedBits);
         const payloadLen = headerBytes[2];
@@ -532,12 +586,13 @@ export class FskSymbolDemodulator {
   }
 
   /**
-   * Finds the linearly interpolated timestamp where `soft` crossed 0 near `expectedBoundaryMs`.
+   * Finds the linearly interpolated timestamp where equalized soft score crossed 0 near `expectedBoundaryMs`.
    */
   private findZeroCrossingError(expectedBoundaryMs: number): number | null {
-    const searchRadius = this.bitDurMs * 0.35;
+    const searchRadius = this.bitDurMs * 0.28;
     const minT = expectedBoundaryMs - searchRadius;
     const maxT = expectedBoundaryMs + searchRadius;
+    const eq = this.lockedEqOffsetDb;
 
     let bestError: number | null = null;
     for (let i = 1; i < this.observations.length; i++) {
@@ -546,9 +601,12 @@ export class FskSymbolDemodulator {
       if (b.t < minT) continue;
       if (a.t > maxT) break;
 
-      if ((a.soft <= 0 && b.soft > 0) || (a.soft >= 0 && b.soft < 0)) {
-        const span = b.soft - a.soft;
-        const frac = span !== 0 ? -a.soft / span : 0.5;
+      const softA = a.bit1Db - a.bit0Db - eq;
+      const softB = b.bit1Db - b.bit0Db - eq;
+
+      if ((softA <= 0 && softB > 0) || (softA >= 0 && softB < 0)) {
+        const span = softB - softA;
+        const frac = span !== 0 ? -softA / span : 0.5;
         const crossT = a.t + frac * (b.t - a.t);
         const err = crossT - expectedBoundaryMs;
         if (bestError === null || Math.abs(err) < Math.abs(bestError)) {
@@ -570,7 +628,7 @@ export class FskSymbolDemodulator {
 /**
  * Real-time FSK Acoustic Receiver powered by Web Audio AnalyserNode:
  * - 2048-pt FFT spectrum for live visualizer
- * - 512-sample (~10.7ms) Hann-windowed Goertzel detector + matched-filter preamble lock
+ * - 512-sample (~10.7ms) Hann-windowed Goertzel detector + equalized preamble lock
  * - Zero-gain silent sink to prevent browser audio graph suspension
  */
 export class AcousticReceiver {
@@ -718,7 +776,6 @@ export class AcousticReceiver {
 
     sourceNode.connect(analyser);
 
-    // Connect a muted 0-gain sink to destination so Chromium/Safari never suspend pull processing
     const silentSink = audioCtx.createGain();
     silentSink.gain.setValueAtTime(0, audioCtx.currentTime);
     analyser.connect(silentSink);
@@ -735,7 +792,6 @@ export class AcousticReceiver {
     this.running = true;
     this.demodulator.reset();
 
-    // 8ms high-resolution sampling loop (~125 Hz)
     this.pollTimer = window.setInterval(() => {
       this.processFrame();
     }, 8);
@@ -771,7 +827,6 @@ export class AcousticReceiver {
   private processFrame(): void {
     if (!this.running || !this.analyser || !this.audioCtx) return;
 
-    // Use Web Audio hardware clock for exact synchronization with OscillatorNode/AnalyserNode
     const audioNowMs = this.audioCtx.currentTime * 1000;
     const wallNowMs = performance.now();
     this.analyser.getFloatTimeDomainData(this.timeBuffer);
@@ -791,7 +846,6 @@ export class AcousticReceiver {
     this.demodulator.pushObservation(audioNowMs, bit0Db, bit1Db, snrDb);
     const nextState = this.demodulator.getState();
 
-    // Update FFT & telemetry ref at ~20fps (50ms) or immediately on state transitions
     if (nextState !== prevState || wallNowMs - this.lastTelemetryEmit >= 50) {
       this.lastTelemetryEmit = wallNowMs;
       this.analyser.getFloatFrequencyData(this.fftBuffer);

@@ -357,4 +357,72 @@ describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulati
     expect(res.valid).toBe(true);
     expect(res.decodedText).toBe(wifi);
   });
+
+  it('decodes accurately despite severe 22 dB speaker/mic frequency tilt and room echo', () => {
+    // Models the real laptop profile: Bit 0 (1.8k) is 22 dB quieter than Bit 1 (2.4k) + 18ms echo!
+    const sampleRate = 48000;
+    const bandCfg = CARRIER_BANDS.audible;
+    const speedCfg = SYMBOL_SPEEDS.turbo;
+    const bitDurSec = speedCfg.bitDurationMs / 1000;
+    const payloadText = 'https://github.com/hammad511/sonic-drop';
+    const frame = encodeFrame(new TextEncoder().encode(payloadText), {
+      enableCompression: true,
+    });
+
+    const leadSec = 0.08;
+    const wakeupSec = WAKEUP_LEAD_BITS * bitDurSec;
+    const totalSamples = Math.ceil(
+      (leadSec + wakeupSec + frame.bits.length * bitDurSec + 0.15) * sampleRate
+    );
+    const dry = new Float32Array(totalSamples);
+    let phase = 0;
+
+    for (let i = 0; i < totalSamples; i++) {
+      const t = i / sampleRate;
+      if (t >= leadSec && t < leadSec + wakeupSec + frame.bits.length * bitDurSec + 0.03) {
+        const dataT = t - (leadSec + wakeupSec);
+        const bit =
+          dataT < 0
+            ? 0
+            : frame.bits[
+                Math.min(frame.bits.length - 1, Math.floor(dataT / bitDurSec))
+              ];
+        const freq = bit === 1 ? bandCfg.freq1 : bandCfg.freq0;
+        // 22 dB tilt: F0 is 0.08 amplitude while F1 is 0.98 amplitude (21.8 dB difference!)
+        const amp = bit === 1 ? 0.98 : 0.08;
+        phase += (2 * Math.PI * freq) / sampleRate;
+        dry[i] = amp * Math.sin(phase);
+      }
+    }
+
+    // Apply 18ms room echo (35% reflection) + ambient noise
+    const delaySamples = Math.round(0.018 * sampleRate);
+    const wet = new Float32Array(totalSamples);
+    for (let i = 0; i < totalSamples; i++) {
+      wet[i] = dry[i] + (i >= delaySamples ? 0.35 * dry[i - delaySamples] : 0);
+    }
+
+    let decodedText: string | null = null;
+    let valid = false;
+    const demod = new FskSymbolDemodulator(speedCfg.bitDurationMs, 8, ({ result }) => {
+      valid = result.valid;
+      if (result.valid) decodedText = new TextDecoder().decode(result.payloadBytes);
+    });
+
+    const stepSamples = Math.round(0.008 * sampleRate);
+    for (let end = 512; end <= totalSamples; end += stepSamples) {
+      const slice = wet.subarray(end - 512, end);
+      const nowMs = (end / sampleRate) * 1000;
+      const { bit0Db, bit1Db, snrDb } = measureBandPowerFromPcm(
+        slice,
+        bandCfg.freq0,
+        bandCfg.freq1,
+        sampleRate
+      );
+      demod.pushObservation(nowMs, bit0Db, bit1Db, snrDb);
+    }
+
+    expect(valid).toBe(true);
+    expect(decodedText).toBe(payloadText);
+  });
 });
