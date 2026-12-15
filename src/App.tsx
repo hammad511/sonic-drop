@@ -54,7 +54,7 @@ export interface EcdhController {
 export function App() {
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('transmit');
   const [sessionMode, setSessionMode] = useState<SessionMode>('broadcast');
-  const [band, setBand] = useState<CarrierBandId>('audible');
+  const [band, setBand] = useState<CarrierBandId>('fast-16fsk');
   const [speed, setSpeed] = useState<SymbolSpeedId>('standard');
   const [sampleRate, setSampleRate] = useState<number>(48000);
   const [isTransmitting, setIsTransmitting] = useState(false);

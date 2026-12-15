@@ -1,5 +1,7 @@
 import {
   CARRIER_BANDS,
+  FSK16_FREQUENCIES,
+  FSK16_SYNC_PREFIX_NIBBLES,
   PROTOCOL_CONSTANTS,
   SYMBOL_SPEEDS,
   type CarrierBandId,
@@ -40,24 +42,40 @@ export interface TransmitOptions {
 }
 
 /**
- * Wake-up carrier duration in bit periods played on F0 (Bit 0) right before
- * the 0xAB (10101011) preamble so speaker amps settle and the receiver sees
- * a sharp 0 -> 1 rising edge at bit 0 of the preamble.
+ * Wake-up carrier duration in symbol periods played on F0 right before
+ * the sync preamble so speaker amps settle before data starts.
  */
 export const WAKEUP_LEAD_BITS = 2;
 
+export function frameToNibbles(bytes: Uint8Array): number[] {
+  const nibbles: number[] = [];
+  for (let i = 0; i < bytes.length; i++) {
+    nibbles.push((bytes[i] >> 4) & 0x0f);
+    nibbles.push(bytes[i] & 0x0f);
+  }
+  return nibbles;
+}
+
 export function estimateTransmissionDurationMs(
   totalBits: number,
-  speed: SymbolSpeedId
+  speed: SymbolSpeedId,
+  band: CarrierBandId = 'audible'
 ): number {
-  const cfg = SYMBOL_SPEEDS[speed];
-  return Math.ceil((totalBits + WAKEUP_LEAD_BITS) * cfg.bitDurationMs + 60);
+  const speedCfg = SYMBOL_SPEEDS[speed];
+  const bandCfg = CARRIER_BANDS[band];
+  if (bandCfg.modulation === '16fsk') {
+    const dataSymbols = Math.ceil(totalBits / 4);
+    const totalSymbols =
+      WAKEUP_LEAD_BITS + FSK16_SYNC_PREFIX_NIBBLES.length + dataSymbols;
+    return Math.ceil(totalSymbols * speedCfg.bitDurationMs + 70);
+  }
+  return Math.ceil((totalBits + WAKEUP_LEAD_BITS) * speedCfg.bitDurationMs + 60);
 }
 
 /**
- * Plays a single encoded acoustic FSK frame using a sine-wave OscillatorNode
- * with 2-bit F0 speaker wake-up lead-in and 4ms smooth amplitude ramping
- * to prevent audible speaker clicks.
+ * Plays a single encoded acoustic FSK frame (either 2-FSK or 4x-faster 16-FSK)
+ * using a sine-wave OscillatorNode with speaker wake-up lead-in and 4ms smooth
+ * amplitude/frequency ramping to prevent speaker clicks.
  */
 export async function transmitFrameOnce(
   frame: EncodedFrame,
@@ -66,7 +84,7 @@ export async function transmitFrameOnce(
 ): Promise<void> {
   const bandCfg = CARRIER_BANDS[options.band];
   const speedCfg = SYMBOL_SPEEDS[options.speed];
-  const bitDurSec = speedCfg.bitDurationMs / 1000;
+  const symDurSec = speedCfg.bitDurationMs / 1000;
   const rampSec = PROTOCOL_CONSTANTS.RAMP_TIME_SEC;
   const volume = Math.min(1, Math.max(0.05, options.volume ?? 0.78));
 
@@ -77,8 +95,7 @@ export async function transmitFrameOnce(
   }
 
   const destination = options.destination ?? audioCtx.destination;
-  const bits = frame.bits;
-  const totalBits = bits.length;
+  const totalBits = frame.bits.length;
 
   if (totalBits === 0) {
     if (ownContext) {
@@ -87,6 +104,36 @@ export async function transmitFrameOnce(
     return;
   }
 
+  // Build symbol frequency schedule for either 16-FSK (4 bits/symbol) or 2-FSK (1 bit/symbol)
+  const is16Fsk = bandCfg.modulation === '16fsk';
+  const freqTable = bandCfg.symbolFreqs ?? FSK16_FREQUENCIES;
+
+  const symbolFreqsToSend: number[] = [];
+  let dataStartSymbolOffset = WAKEUP_LEAD_BITS;
+
+  if (is16Fsk) {
+    // 2 wake-up symbols on F0 (1600 Hz) + 4-nibble sync prefix [0x0, 0xF, 0x5, 0xA]
+    for (let w = 0; w < WAKEUP_LEAD_BITS; w++) {
+      symbolFreqsToSend.push(freqTable[0]);
+    }
+    for (const syncNib of FSK16_SYNC_PREFIX_NIBBLES) {
+      symbolFreqsToSend.push(freqTable[syncNib]);
+    }
+    dataStartSymbolOffset = WAKEUP_LEAD_BITS + FSK16_SYNC_PREFIX_NIBBLES.length;
+    const nibbles = frameToNibbles(frame.bytes);
+    for (const nib of nibbles) {
+      symbolFreqsToSend.push(freqTable[nib]);
+    }
+  } else {
+    for (let w = 0; w < WAKEUP_LEAD_BITS; w++) {
+      symbolFreqsToSend.push(bandCfg.freq0);
+    }
+    for (let i = 0; i < totalBits; i++) {
+      symbolFreqsToSend.push(frame.bits[i] === 1 ? bandCfg.freq1 : bandCfg.freq0);
+    }
+  }
+
+  const totalSymbols = symbolFreqsToSend.length;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
   osc.type = 'sine';
@@ -94,30 +141,23 @@ export async function transmitFrameOnce(
   gain.connect(destination);
 
   const leadSilenceSec = 0.03;
-  const wakeupDurSec = WAKEUP_LEAD_BITS * bitDurSec;
-  const tailHoldSec = 0.03;
-
+  const tailHoldSec = 0.035;
   const oscStartTime = audioCtx.currentTime + leadSilenceSec;
-  const dataStartTime = oscStartTime + wakeupDurSec;
-  const dataEndTime = dataStartTime + totalBits * bitDurSec;
-  const oscEndTime = dataEndTime + tailHoldSec;
+  const oscEndTime = oscStartTime + totalSymbols * symDurSec + tailHoldSec;
 
   // Initialize silent before lead-in to prevent pop
   gain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
   gain.gain.setValueAtTime(0.0001, oscStartTime);
-
-  // Smooth 4ms attack envelope onto F0 wake-up carrier
   gain.gain.linearRampToValueAtTime(volume, oscStartTime + rampSec);
-  osc.frequency.setValueAtTime(bandCfg.freq0, oscStartTime);
 
-  // Schedule phase-continuous FSK symbols with smooth 4ms transitions
-  let prevFreq = bandCfg.freq0;
-  for (let i = 0; i < totalBits; i++) {
-    const bit = bits[i];
-    const freq = bit === 1 ? bandCfg.freq1 : bandCfg.freq0;
-    const t = dataStartTime + i * bitDurSec;
+  // Schedule phase-continuous FSK tones with smooth 4ms transitions
+  let prevFreq = symbolFreqsToSend[0];
+  osc.frequency.setValueAtTime(prevFreq, oscStartTime);
 
+  for (let s = 1; s < totalSymbols; s++) {
+    const freq = symbolFreqsToSend[s];
     if (freq !== prevFreq) {
+      const t = oscStartTime + s * symDurSec;
       osc.frequency.setValueAtTime(prevFreq, t);
       osc.frequency.linearRampToValueAtTime(freq, t + rampSec);
       prevFreq = freq;
@@ -132,8 +172,8 @@ export async function transmitFrameOnce(
   osc.stop(oscEndTime + 0.015);
 
   const estimatedTotalMs = (oscEndTime - oscStartTime) * 1000;
-  const wallDataStart = performance.now() + (leadSilenceSec + wakeupDurSec) * 1000;
   const wallOscStart = performance.now() + leadSilenceSec * 1000;
+  const bitsPerSym = bandCfg.bitsPerSymbol;
 
   return new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -179,15 +219,15 @@ export async function transmitFrameOnce(
 
     const tick = () => {
       if (settled) return;
-      const nowWall = performance.now();
-      const elapsedTotalMs = Math.max(0, nowWall - wallOscStart);
-      const elapsedDataMs = Math.max(0, nowWall - wallDataStart);
-      const bitIndex = Math.min(
-        totalBits - 1,
-        Math.floor(elapsedDataMs / speedCfg.bitDurationMs)
+      const elapsedTotalMs = Math.max(0, performance.now() - wallOscStart);
+      const symIdx = Math.min(
+        totalSymbols - 1,
+        Math.floor(elapsedTotalMs / speedCfg.bitDurationMs)
       );
-      const currentBit = nowWall < wallDataStart ? 0 : (bits[bitIndex] ?? 0);
-      const currentFreqHz = currentBit === 1 ? bandCfg.freq1 : bandCfg.freq0;
+      const dataSymIdx = Math.max(0, symIdx - dataStartSymbolOffset);
+      const bitIndex = Math.min(totalBits - 1, dataSymIdx * bitsPerSym);
+      const currentBit = frame.bits[bitIndex] ?? 0;
+      const currentFreqHz = symbolFreqsToSend[symIdx] ?? bandCfg.freq0;
       const progress = Math.min(1, elapsedTotalMs / Math.max(1, estimatedTotalMs));
 
       options.onProgress?.({
@@ -214,9 +254,8 @@ export async function transmitFrameOnce(
       options.onProgress?.({
         bitIndex: totalBits - 1,
         totalBits,
-        currentBit: bits[totalBits - 1] ?? 0,
-        currentFreqHz:
-          (bits[totalBits - 1] ?? 0) === 1 ? bandCfg.freq1 : bandCfg.freq0,
+        currentBit: frame.bits[totalBits - 1] ?? 0,
+        currentFreqHz: symbolFreqsToSend[totalSymbols - 1] ?? bandCfg.freq0,
         progress: 1,
         elapsedMs: estimatedTotalMs,
         estimatedTotalMs,

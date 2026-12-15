@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { EcdhController } from '../App';
 import {
+  CARRIER_BANDS,
   type CarrierBandId,
   type SymbolSpeedId,
 } from '../audio/config';
@@ -556,13 +557,17 @@ export function ReceiveConsole({
 
             <div className="grid grid-cols-3 gap-2 font-mono text-[11px]">
               <div className="hw-recessed rounded-[4px] p-2 text-center">
-                <div className="text-[9px] text-[#7C8290]">BIT 0 (F0)</div>
+                <div className="text-[9px] text-[#7C8290]">
+                  {CARRIER_BANDS[band].modulation === '16fsk' ? '2ND TONE' : 'BIT 0 (F0)'}
+                </div>
                 <div className="mt-0.5 font-semibold text-[#F3F4F6]">
                   {telemetry ? `${telemetry.bit0Db.toFixed(0)} dB` : '--'}
                 </div>
               </div>
               <div className="hw-recessed rounded-[4px] p-2 text-center">
-                <div className="text-[9px] text-[#7C8290]">BIT 1 (F1)</div>
+                <div className="text-[9px] text-[#7C8290]">
+                  {CARRIER_BANDS[band].modulation === '16fsk' ? 'PEAK TONE' : 'BIT 1 (F1)'}
+                </div>
                 <div className="mt-0.5 font-semibold text-[#FF5500]">
                   {telemetry ? `${telemetry.bit1Db.toFixed(0)} dB` : '--'}
                 </div>

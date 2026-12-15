@@ -549,8 +549,9 @@ export function TransmitConsole({
 
   const bandCfg = CARRIER_BANDS[band];
   const speedCfg = SYMBOL_SPEEDS[speed];
+  const effectiveBps = speedCfg.bps * bandCfg.bitsPerSymbol;
   const estDurationSec = previewFrame
-    ? (estimateTransmissionDurationMs(previewFrame.bits.length, speed) / 1000).toFixed(1)
+    ? (estimateTransmissionDurationMs(previewFrame.bits.length, speed, band) / 1000).toFixed(1)
     : '0.0';
 
   const hoveredByte = useMemo(() => {
@@ -925,7 +926,7 @@ export function TransmitConsole({
               <span className="text-[#F3F4F6]">{Math.round(volume * 100)}%</span>
             </div>
             <span>
-              {bandCfg.shortName} · {speedCfg.bps} bps
+              {bandCfg.shortName} · {effectiveBps} bps
             </span>
           </div>
 
@@ -1207,7 +1208,9 @@ export function TransmitConsole({
                 INSPECTOR IDLE — Hover any byte in matrix
               </span>
               <span className="text-[#7C8290]">
-                F0: {bandCfg.freq0} Hz · F1: {bandCfg.freq1} Hz · 4ms Envelope
+                {bandCfg.modulation === '16fsk'
+                  ? '16-FSK: 1.6–4.6 kHz (4 bits/sym) · 4ms Envelope'
+                  : `F0: ${bandCfg.freq0} Hz · F1: ${bandCfg.freq1} Hz · 4ms Envelope`}
               </span>
             </>
           )}

@@ -1,5 +1,7 @@
 import {
   CARRIER_BANDS,
+  FSK16_FREQUENCIES,
+  FSK16_FULL_SYNC_NIBBLES,
   PROTOCOL_CONSTANTS,
   SYMBOL_SPEEDS,
   type CarrierBandId,
@@ -116,25 +118,34 @@ export function measureLocalNoiseFloorDb(
   return samples[Math.floor(samples.length / 2)];
 }
 
-// Precomputed Hann window for short-window Goertzel demodulation (512 samples ≈ 10.67 ms @ 48 kHz)
+// Precomputed Hann windows: 512 samples (~10.7ms) for 2-FSK, 1024 samples (~21.3ms) for 16-FSK
 const GOERTZEL_WINDOW_SIZE = 512;
 const HANN_WINDOW = new Float32Array(GOERTZEL_WINDOW_SIZE);
 for (let i = 0; i < GOERTZEL_WINDOW_SIZE; i++) {
   HANN_WINDOW[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (GOERTZEL_WINDOW_SIZE - 1)));
 }
 
+const GOERTZEL_16FSK_WINDOW_SIZE = 1024;
+const HANN_WINDOW_1024 = new Float32Array(GOERTZEL_16FSK_WINDOW_SIZE);
+for (let i = 0; i < GOERTZEL_16FSK_WINDOW_SIZE; i++) {
+  HANN_WINDOW_1024[i] =
+    0.5 * (1 - Math.cos((2 * Math.PI * i) / (GOERTZEL_16FSK_WINDOW_SIZE - 1)));
+}
+
 /**
  * Exact Hann-windowed Goertzel power detector (dBFS) over the most recent
- * `GOERTZEL_WINDOW_SIZE` PCM samples.
+ * `windowSize` PCM samples (512 for 2-FSK, 1024 for 16-FSK).
  */
 export function measureGoertzelDb(
   pcmSamples: Float32Array,
   targetHz: number,
-  sampleRate: number
+  sampleRate: number,
+  windowSize: 512 | 1024 = 512
 ): number {
-  const n = Math.min(GOERTZEL_WINDOW_SIZE, pcmSamples.length);
+  const n = Math.min(windowSize, pcmSamples.length);
   if (n < 64) return -140;
 
+  const win = windowSize === 1024 && n === 1024 ? HANN_WINDOW_1024 : HANN_WINDOW;
   const start = pcmSamples.length - n;
   const omega = (2 * Math.PI * targetHz) / sampleRate;
   const coeff = 2 * Math.cos(omega);
@@ -142,7 +153,8 @@ export function measureGoertzelDb(
   let s1 = 0;
   let s2 = 0;
   for (let i = 0; i < n; i++) {
-    const windowed = pcmSamples[start + i] * HANN_WINDOW[i];
+    const w = i < win.length ? win[i] : 1;
+    const windowed = pcmSamples[start + i] * w;
     const s0 = windowed + coeff * s1 - s2;
     s2 = s1;
     s1 = s0;
@@ -152,6 +164,45 @@ export function measureGoertzelDb(
   const normScale = (n * 0.25) * (n * 0.25);
   const normalizedPower = Math.max(power / normScale, 1e-14);
   return 10 * Math.log10(normalizedPower);
+}
+
+/**
+ * Measures all 16 carrier frequencies (1.6-4.6 kHz) plus adjacent noise floor
+ * using a 1024-sample (~21.3 ms) Hann-windowed Goertzel bank (< -42 dB adjacent leakage).
+ */
+export function measure16FskBandFromPcm(
+  pcmSamples: Float32Array,
+  symbolFreqs: readonly number[],
+  sampleRate: number
+): {
+  powers: Float32Array;
+  peakDb: number;
+  bestSymbol: number;
+  noiseFloorDb: number;
+  snrDb: number;
+} {
+  const powers = new Float32Array(16);
+  let peakDb = -160;
+  let bestSymbol = 0;
+
+  for (let s = 0; s < 16; s++) {
+    const db = measureGoertzelDb(pcmSamples, symbolFreqs[s], sampleRate, 1024);
+    powers[s] = db;
+    if (db > peakDb) {
+      peakDb = db;
+      bestSymbol = s;
+    }
+  }
+
+  // Noise floor from 4 adjacent off-band frequencies below 1.6k and above 4.6k
+  const refFreqs = [1150, 1300, 4950, 5150];
+  const noiseVals = refFreqs
+    .map((f) => measureGoertzelDb(pcmSamples, f, sampleRate, 1024))
+    .sort((a, b) => a - b);
+  const noiseFloorDb = (noiseVals[1] + noiseVals[2]) * 0.5;
+  const snrDb = Math.max(0, peakDb - noiseFloorDb);
+
+  return { powers, peakDb, bestSymbol, noiseFloorDb, snrDb };
 }
 
 /**
@@ -886,10 +937,472 @@ export class FskSymbolDemodulator {
   }
 }
 
+interface Fsk16Observation {
+  t: number;
+  powers: Float32Array; // 16 channel dBFS values
+  snrDb: number;
+}
+
+/**
+ * Pure, testable 16-FSK Multi-Tone Symbol Demodulator (4 bits/symbol = 4x speed):
+ * - 6-symbol sync lock ([0x0, 0xF, 0x5, 0xA, 0xA, 0xB]) with peak correlation tracking
+ * - Automatic linear frequency-slope equalizer across 1.6-4.6 kHz
+ * - Median impulse filtering + Max-Log-MAP per-bit LLR demapping
+ * - Acoustic HARQ Soft-Packet Combining + Hamming(7,4) FEC + CRC-8 verification
+ */
+export class Fsk16SymbolDemodulator {
+  private symDurMs: number;
+  private snrThresholdDb: number;
+  private onDecoded: DemodulatorFrameCallback;
+
+  private state: ReceiverState = 'IDLE';
+  private stateFlashUntil = 0;
+  private observations: Fsk16Observation[] = [];
+
+  private bestSyncScore = -Infinity;
+  private bestSyncEndMs = 0;
+  private bestSlopeDbPerCh = 0;
+
+  private frameStartMs = 0;
+  private dataOriginMs = 0;
+  private slopeDbPerCh = 0;
+  private nextDataSymIdx = 0;
+  private decodedBits: number[] = [];
+  private decodedSoftValues: number[] = [];
+  private recentBits: number[] = [];
+  private expectedTotalBits = 0;
+  private snrSum = 0;
+  private snrCount = 0;
+  private consecutiveLowSnrSyms = 0;
+
+  private harqBuffer: {
+    bitCount: number;
+    softSum: number[];
+    passes: number;
+    updatedAtMs: number;
+  } | null = null;
+
+  constructor(
+    symDurMs: number,
+    snrThresholdDb: number,
+    onDecoded: DemodulatorFrameCallback
+  ) {
+    this.symDurMs = symDurMs;
+    this.snrThresholdDb = snrThresholdDb;
+    this.onDecoded = onDecoded;
+  }
+
+  public configure(symDurMs: number, snrThresholdDb: number): void {
+    const changed = Math.abs(this.symDurMs - symDurMs) > 0.1;
+    this.symDurMs = symDurMs;
+    this.snrThresholdDb = snrThresholdDb;
+    if (changed) {
+      this.harqBuffer = null;
+      this.reset();
+    }
+  }
+
+  public setSnrThreshold(db: number): void {
+    this.snrThresholdDb = db;
+  }
+
+  public clearHarqBuffer(): void {
+    this.harqBuffer = null;
+  }
+
+  public reset(): void {
+    this.state = 'IDLE';
+    this.observations = [];
+    this.bestSyncScore = -Infinity;
+    this.bestSyncEndMs = 0;
+    this.bestSlopeDbPerCh = 0;
+    this.frameStartMs = 0;
+    this.dataOriginMs = 0;
+    this.slopeDbPerCh = 0;
+    this.nextDataSymIdx = 0;
+    this.decodedBits = [];
+    this.decodedSoftValues = [];
+    this.expectedTotalBits = 0;
+    this.snrSum = 0;
+    this.snrCount = 0;
+    this.consecutiveLowSnrSyms = 0;
+  }
+
+  public getState(): ReceiverState {
+    return this.state;
+  }
+
+  public getRecentBits(): number[] {
+    return [...this.recentBits];
+  }
+
+  public getDecodedBitCount(): number {
+    return this.decodedBits.length;
+  }
+
+  public getExpectedTotalBits(): number {
+    return this.expectedTotalBits;
+  }
+
+  public getClockDriftMs(): number {
+    return 0;
+  }
+
+  public pushObservation(
+    nowMs: number,
+    powers: Float32Array,
+    snrDb: number
+  ): void {
+    this.observations.push({ t: nowMs, powers, snrDb });
+
+    const retentionMs = Math.max(1500, this.symDurMs * 10);
+    const cutoff = nowMs - retentionMs;
+    while (this.observations.length > 0 && this.observations[0].t < cutoff) {
+      this.observations.shift();
+    }
+
+    if (
+      (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') &&
+      nowMs >= this.stateFlashUntil
+    ) {
+      this.reset();
+    }
+
+    if (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') {
+      return;
+    }
+
+    if (this.state === 'IDLE' || this.state === 'PREAMBLE_LOCK') {
+      this.evaluateSyncSearch(nowMs, snrDb);
+    } else if (this.state === 'DECODING') {
+      this.decodeAvailableSymbols(nowMs);
+    }
+  }
+
+  private medianWindowPowers(
+    startMs: number,
+    endMs: number
+  ): { powers: Float32Array; avgSnr: number; count: number } {
+    const matched: Fsk16Observation[] = [];
+    for (let i = this.observations.length - 1; i >= 0; i--) {
+      const obs = this.observations[i];
+      if (obs.t > endMs) continue;
+      if (obs.t < startMs) break;
+      matched.push(obs);
+    }
+
+    if (matched.length === 0) {
+      const center = (startMs + endMs) * 0.5;
+      const maxDist = this.symDurMs * 0.45;
+      let bestDist = Infinity;
+      let bestObs: Fsk16Observation | null = null;
+      for (let i = this.observations.length - 1; i >= 0; i--) {
+        const obs = this.observations[i];
+        const dist = Math.abs(obs.t - center);
+        if (dist < bestDist && dist <= maxDist) {
+          bestDist = dist;
+          bestObs = obs;
+        }
+        if (obs.t < center - maxDist) break;
+      }
+      if (!bestObs) {
+        return { powers: new Float32Array(16).fill(-120), avgSnr: 0, count: 0 };
+      }
+      return { powers: bestObs.powers, avgSnr: bestObs.snrDb, count: 1 };
+    }
+
+    const medPowers = new Float32Array(16);
+    const tmp = new Array<number>(matched.length);
+    const mid = matched.length >> 1;
+
+    for (let ch = 0; ch < 16; ch++) {
+      for (let k = 0; k < matched.length; k++) {
+        tmp[k] = matched[k].powers[ch];
+      }
+      tmp.sort((a, b) => a - b);
+      medPowers[ch] =
+        matched.length % 2 === 1 ? tmp[mid] : (tmp[mid - 1] + tmp[mid]) * 0.5;
+    }
+
+    for (let k = 0; k < matched.length; k++) tmp[k] = matched[k].snrDb;
+    tmp.sort((a, b) => a - b);
+    const avgSnr =
+      matched.length % 2 === 1 ? tmp[mid] : (tmp[mid - 1] + tmp[mid]) * 0.5;
+
+    return { powers: medPowers, avgSnr, count: matched.length };
+  }
+
+  private evaluateSyncSearch(nowMs: number, currentSnrDb: number): void {
+    const symDur = this.symDurMs;
+    const syncSeq = FSK16_FULL_SYNC_NIBBLES; // [0x0, 0xF, 0x5, 0xA, 0xA, 0xB]
+    const syncLen = syncSeq.length;
+
+    if (currentSnrDb >= this.snrThresholdDb) {
+      this.state = 'PREAMBLE_LOCK';
+    } else if (this.bestSyncScore === -Infinity) {
+      this.state = 'IDLE';
+    }
+
+    const candidateEnd = nowMs - symDur * 0.12;
+    const earliestNeeded = candidateEnd - syncLen * symDur;
+    if (
+      this.observations.length === 0 ||
+      this.observations[0].t > earliestNeeded + symDur * 0.25
+    ) {
+      return;
+    }
+
+    const winStats: { powers: Float32Array; avgSnr: number; count: number }[] = [];
+    let totalSnr = 0;
+
+    for (let k = 0; k < syncLen; k++) {
+      const sStart = candidateEnd - (syncLen - k) * symDur;
+      const stats = this.medianWindowPowers(
+        sStart + symDur * 0.32,
+        sStart + symDur * 0.85
+      );
+      if (stats.count === 0 || stats.avgSnr < Math.min(this.snrThresholdDb * 0.55, 4.5)) {
+        winStats.length = 0;
+        break;
+      }
+      winStats.push(stats);
+      totalSnr += stats.avgSnr;
+    }
+
+    let allMatched = false;
+    let score = 0;
+    let slope = 0;
+
+    if (winStats.length === syncLen) {
+      // Estimate linear speaker/mic frequency tilt from 0x0 (1.6k) vs 0xF (4.6k)
+      const pLow = winStats[0].powers[0];
+      const pHigh = winStats[1].powers[15];
+      slope = Math.max(-1.6, Math.min(1.6, (pHigh - pLow) / 15));
+
+      allMatched = true;
+      for (let k = 0; k < syncLen; k++) {
+        const expectedSym = syncSeq[k];
+        const raw = winStats[k].powers;
+        let bestSym = 0;
+        let bestDb = -Infinity;
+        let secondDb = -Infinity;
+
+        for (let ch = 0; ch < 16; ch++) {
+          const eqDb = raw[ch] - slope * (ch - 7.5);
+          if (eqDb > bestDb) {
+            secondDb = bestDb;
+            bestDb = eqDb;
+            bestSym = ch;
+          } else if (eqDb > secondDb) {
+            secondDb = eqDb;
+          }
+        }
+
+        const margin = bestDb - secondDb;
+        if (bestSym !== expectedSym || margin < 2.2) {
+          allMatched = false;
+          break;
+        }
+        score += Math.min(24, margin);
+      }
+    }
+
+    if (allMatched && score >= this.bestSyncScore) {
+      this.bestSyncScore = score;
+      this.bestSyncEndMs = candidateEnd;
+      this.bestSlopeDbPerCh = slope;
+    }
+
+    if (
+      this.bestSyncScore > -Infinity &&
+      (nowMs - this.bestSyncEndMs >= symDur * 0.42 ||
+        (!allMatched && nowMs - this.bestSyncEndMs >= symDur * 0.2))
+    ) {
+      this.state = 'DECODING';
+      this.frameStartMs = this.bestSyncEndMs - syncLen * symDur;
+      this.dataOriginMs = this.bestSyncEndMs;
+      this.slopeDbPerCh = this.bestSlopeDbPerCh;
+      this.nextDataSymIdx = 0;
+      this.decodedBits = [...PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS];
+      this.decodedSoftValues = PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS.map((b) =>
+        b === 1 ? 24 : -24
+      );
+      this.expectedTotalBits = 32;
+      this.snrSum = totalSnr > 0 ? totalSnr : currentSnrDb * syncLen;
+      this.snrCount = syncLen;
+      this.consecutiveLowSnrSyms = 0;
+
+      for (const b of PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS) {
+        this.pushRecentBit(b);
+      }
+
+      this.bestSyncScore = -Infinity;
+      this.bestSyncEndMs = 0;
+      this.bestSlopeDbPerCh = 0;
+
+      this.decodeAvailableSymbols(nowMs);
+    }
+  }
+
+  private decodeAvailableSymbols(nowMs: number): void {
+    const symDur = this.symDurMs;
+
+    while (this.state === 'DECODING') {
+      const symStart = this.dataOriginMs + this.nextDataSymIdx * symDur;
+      if (nowMs < symStart + symDur * 0.9) {
+        break;
+      }
+
+      const stats = this.medianWindowPowers(
+        symStart + symDur * 0.36,
+        symStart + symDur * 0.88
+      );
+
+      if (stats.avgSnr < Math.max(2.0, this.snrThresholdDb * 0.3)) {
+        this.consecutiveLowSnrSyms++;
+        if (this.consecutiveLowSnrSyms >= 6) {
+          this.reset();
+          return;
+        }
+      } else {
+        this.consecutiveLowSnrSyms = 0;
+      }
+
+      // Equalize all 16 channels using locked slope
+      const eqPowers = new Float32Array(16);
+      let bestSym = 0;
+      let bestDb = -Infinity;
+      for (let ch = 0; ch < 16; ch++) {
+        const eq = stats.powers[ch] - this.slopeDbPerCh * (ch - 7.5);
+        eqPowers[ch] = eq;
+        if (eq > bestDb) {
+          bestDb = eq;
+          bestSym = ch;
+        }
+      }
+
+      // Max-Log-MAP per-bit soft LLRs across all 4 bits of the 16-FSK nibble
+      for (let bitPos = 3; bitPos >= 0; bitPos--) {
+        const mask = 1 << bitPos;
+        let max1 = -Infinity;
+        let max0 = -Infinity;
+        for (let ch = 0; ch < 16; ch++) {
+          if ((ch & mask) !== 0) {
+            if (eqPowers[ch] > max1) max1 = eqPowers[ch];
+          } else {
+            if (eqPowers[ch] > max0) max0 = eqPowers[ch];
+          }
+        }
+        const llr = Math.max(-24, Math.min(24, max1 - max0));
+        const bit: 0 | 1 = ((bestSym >> bitPos) & 1) === 1 ? 1 : 0;
+        this.decodedBits.push(bit);
+        this.decodedSoftValues.push(llr);
+        this.pushRecentBit(bit);
+      }
+
+      this.snrSum += stats.avgSnr;
+      this.snrCount++;
+      this.nextDataSymIdx++;
+
+      if (this.decodedBits.length === 24) {
+        const headerBytes = bitsToBytes(this.decodedBits);
+        const payloadLen = headerBytes[2];
+        const totalBytes = 4 + payloadLen * 2;
+        this.expectedTotalBits = totalBytes * 8;
+      }
+
+      if (
+        this.expectedTotalBits >= 32 &&
+        this.decodedBits.length >= this.expectedTotalBits
+      ) {
+        const frameBytes = bitsToBytes(this.decodedBits);
+        let result = decodeFrame(frameBytes);
+
+        // Acoustic HARQ soft-combining fallback if a burst corrupted this pass
+        if (!result.valid) {
+          const harqRescued = this.tryHarqCombine(nowMs);
+          if (harqRescued) {
+            result = harqRescued;
+          }
+        }
+
+        if (result.valid) {
+          this.harqBuffer = null;
+        } else {
+          this.saveForHarq(nowMs);
+        }
+
+        const avgSnrDb =
+          this.snrCount > 0 ? Number((this.snrSum / this.snrCount).toFixed(1)) : 0;
+        const latencyMs = Math.max(0, Math.round(nowMs - this.frameStartMs));
+
+        this.state = result.valid ? 'VERIFIED' : 'CRC_ERROR';
+        this.stateFlashUntil = nowMs + 1500;
+        this.observations = [];
+
+        this.onDecoded({ result, avgSnrDb, latencyMs });
+        return;
+      }
+    }
+  }
+
+  private saveForHarq(nowMs: number): void {
+    const bitCount = this.decodedSoftValues.length;
+    if (
+      this.harqBuffer &&
+      this.harqBuffer.bitCount === bitCount &&
+      nowMs - this.harqBuffer.updatedAtMs <= 90_000 &&
+      this.harqBuffer.passes < 4
+    ) {
+      const nextSum = this.harqBuffer.softSum.map(
+        (v, idx) => v + (this.decodedSoftValues[idx] ?? 0)
+      );
+      this.harqBuffer = {
+        bitCount,
+        softSum: nextSum,
+        passes: this.harqBuffer.passes + 1,
+        updatedAtMs: nowMs,
+      };
+    } else {
+      this.harqBuffer = {
+        bitCount,
+        softSum: [...this.decodedSoftValues],
+        passes: 1,
+        updatedAtMs: nowMs,
+      };
+    }
+  }
+
+  private tryHarqCombine(nowMs: number): DecodedFrameResult | null {
+    if (
+      !this.harqBuffer ||
+      this.harqBuffer.bitCount !== this.decodedSoftValues.length ||
+      nowMs - this.harqBuffer.updatedAtMs > 90_000
+    ) {
+      return null;
+    }
+
+    const combinedSoft = this.harqBuffer.softSum.map(
+      (v, idx) => v + (this.decodedSoftValues[idx] ?? 0)
+    );
+    const combinedBits = combinedSoft.map((v) => (v >= 0 ? 1 : 0));
+    const combinedBytes = bitsToBytes(combinedBits);
+    const res = decodeFrame(combinedBytes);
+    return res.valid && !res.uncorrectableDetected ? res : null;
+  }
+
+  private pushRecentBit(bit: 0 | 1): void {
+    this.recentBits.push(bit);
+    if (this.recentBits.length > 64) {
+      this.recentBits.shift();
+    }
+  }
+}
+
 /**
  * Real-time FSK Acoustic Receiver powered by Web Audio AnalyserNode:
  * - 2048-pt FFT spectrum for live visualizer
- * - 512-sample (~10.7ms) Hann-windowed Goertzel detector + equalized preamble lock
+ * - Supports both 2-FSK (512-pt Goertzel) and 4x-faster 16-FSK (1024-pt Goertzel)
  * - Zero-gain silent sink to prevent browser audio graph suspension
  */
 export class AcousticReceiver {
@@ -917,7 +1430,8 @@ export class AcousticReceiver {
   private onPacket?: (packet: ReceivedPacketEvent) => void;
   private onError?: (error: Error) => void;
 
-  private demodulator: FskSymbolDemodulator;
+  private demodulator2Fsk: FskSymbolDemodulator;
+  private demodulator16Fsk: Fsk16SymbolDemodulator;
   private lastTelemetryEmit = 0;
 
   constructor(options: AcousticReceiverOptions) {
@@ -928,20 +1442,31 @@ export class AcousticReceiver {
     this.onPacket = options.onPacket;
     this.onError = options.onError;
 
-    this.demodulator = new FskSymbolDemodulator(
+    const emitPacket: DemodulatorFrameCallback = ({
+      result,
+      avgSnrDb,
+      latencyMs,
+    }) => {
+      this.onPacket?.({
+        id: `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        timestamp: Date.now(),
+        band: this.band,
+        speed: this.speed,
+        snrDb: avgSnrDb,
+        latencyMs,
+        result,
+      });
+    };
+
+    this.demodulator2Fsk = new FskSymbolDemodulator(
       SYMBOL_SPEEDS[this.speed].bitDurationMs,
       this.snrThresholdDb,
-      ({ result, avgSnrDb, latencyMs }) => {
-        this.onPacket?.({
-          id: `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          timestamp: Date.now(),
-          band: this.band,
-          speed: this.speed,
-          snrDb: avgSnrDb,
-          latencyMs,
-          result,
-        });
-      }
+      emitPacket
+    );
+    this.demodulator16Fsk = new Fsk16SymbolDemodulator(
+      SYMBOL_SPEEDS[this.speed].bitDurationMs,
+      this.snrThresholdDb,
+      emitPacket
     );
   }
 
@@ -949,19 +1474,21 @@ export class AcousticReceiver {
     const bandChanged = this.band !== band;
     this.band = band;
     this.speed = speed;
-    this.demodulator.configure(
-      SYMBOL_SPEEDS[speed].bitDurationMs,
-      this.snrThresholdDb
-    );
+    const symDur = SYMBOL_SPEEDS[speed].bitDurationMs;
+    this.demodulator2Fsk.configure(symDur, this.snrThresholdDb);
+    this.demodulator16Fsk.configure(symDur, this.snrThresholdDb);
     if (bandChanged) {
-      this.demodulator.clearHarqBuffer();
-      this.demodulator.reset();
+      this.demodulator2Fsk.clearHarqBuffer();
+      this.demodulator2Fsk.reset();
+      this.demodulator16Fsk.clearHarqBuffer();
+      this.demodulator16Fsk.reset();
     }
   }
 
   public setSnrThreshold(db: number): void {
     this.snrThresholdDb = db;
-    this.demodulator.setSnrThreshold(db);
+    this.demodulator2Fsk.setSnrThreshold(db);
+    this.demodulator16Fsk.setSnrThreshold(db);
   }
 
   public getAnalyser(): AnalyserNode | null {
@@ -1052,7 +1579,8 @@ export class AcousticReceiver {
       new ArrayBuffer(analyser.fftSize * 4)
     );
     this.running = true;
-    this.demodulator.reset();
+    this.demodulator2Fsk.reset();
+    this.demodulator16Fsk.reset();
 
     this.pollTimer = window.setInterval(() => {
       this.processFrame();
@@ -1083,7 +1611,8 @@ export class AcousticReceiver {
     this.sourceNode = null;
     this.analyser = null;
     this.silentSink = null;
-    this.demodulator.reset();
+    this.demodulator2Fsk.reset();
+    this.demodulator16Fsk.reset();
   }
 
   private processFrame(): void {
@@ -1097,27 +1626,55 @@ export class AcousticReceiver {
     const sampleRate = this.audioCtx.sampleRate;
     const fftSize = this.analyser.fftSize;
 
-    const { bit0Db, bit1Db, noiseFloorDb, snrDb } = measureBandPowerFromPcm(
-      this.timeBuffer,
-      bandCfg.freq0,
-      bandCfg.freq1,
-      sampleRate
-    );
+    let bit0Db = -120;
+    let bit1Db = -120;
+    let noiseFloorDb = -110;
+    let snrDb = 0;
+    let prevState: ReceiverState = 'IDLE';
+    let nextState: ReceiverState = 'IDLE';
+    let dominantBit: 0 | 1 | null = null;
+    let activeDemod: FskSymbolDemodulator | Fsk16SymbolDemodulator;
 
-    const prevState = this.demodulator.getState();
-    this.demodulator.pushObservation(audioNowMs, bit0Db, bit1Db, snrDb);
-    const nextState = this.demodulator.getState();
+    if (bandCfg.modulation === '16fsk') {
+      const freqs = bandCfg.symbolFreqs ?? FSK16_FREQUENCIES;
+      const m = measure16FskBandFromPcm(this.timeBuffer, freqs, sampleRate);
+      bit0Db = m.powers[0];
+      bit1Db = m.peakDb;
+      noiseFloorDb = m.noiseFloorDb;
+      snrDb = m.snrDb;
 
-    if (nextState !== prevState || wallNowMs - this.lastTelemetryEmit >= 50) {
-      this.lastTelemetryEmit = wallNowMs;
-      this.analyser.getFloatFrequencyData(this.fftBuffer);
+      prevState = this.demodulator16Fsk.getState();
+      this.demodulator16Fsk.pushObservation(audioNowMs, m.powers, snrDb);
+      nextState = this.demodulator16Fsk.getState();
+      activeDemod = this.demodulator16Fsk;
+      dominantBit = snrDb >= this.snrThresholdDb ? ((m.bestSymbol & 1) as 0 | 1) : null;
+    } else {
+      const m = measureBandPowerFromPcm(
+        this.timeBuffer,
+        bandCfg.freq0,
+        bandCfg.freq1,
+        sampleRate
+      );
+      bit0Db = m.bit0Db;
+      bit1Db = m.bit1Db;
+      noiseFloorDb = m.noiseFloorDb;
+      snrDb = m.snrDb;
 
-      const dominantBit: 0 | 1 | null =
+      prevState = this.demodulator2Fsk.getState();
+      this.demodulator2Fsk.pushObservation(audioNowMs, bit0Db, bit1Db, snrDb);
+      nextState = this.demodulator2Fsk.getState();
+      activeDemod = this.demodulator2Fsk;
+      dominantBit =
         snrDb >= this.snrThresholdDb && Math.abs(bit1Db - bit0Db) >= 1.8
           ? bit1Db > bit0Db
             ? 1
             : 0
           : null;
+    }
+
+    if (nextState !== prevState || wallNowMs - this.lastTelemetryEmit >= 50) {
+      this.lastTelemetryEmit = wallNowMs;
+      this.analyser.getFloatFrequencyData(this.fftBuffer);
 
       this.onTelemetry?.({
         state: nextState,
@@ -1129,10 +1686,10 @@ export class AcousticReceiver {
         sampleRate,
         fftSize,
         fftData: this.fftBuffer,
-        recentBits: this.demodulator.getRecentBits(),
-        decodedBitCount: this.demodulator.getDecodedBitCount(),
-        expectedTotalBits: this.demodulator.getExpectedTotalBits(),
-        clockDriftMs: this.demodulator.getClockDriftMs(),
+        recentBits: activeDemod.getRecentBits(),
+        decodedBitCount: activeDemod.getDecodedBitCount(),
+        expectedTotalBits: activeDemod.getExpectedTotalBits(),
+        clockDriftMs: activeDemod.getClockDriftMs(),
       });
     }
   }

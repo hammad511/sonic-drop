@@ -260,7 +260,9 @@ export function ProtocolDocsTab() {
               >
                 <span className="text-[#F3F4F6]">{b.name}</span>
                 <span className="text-[#FF5500]">
-                  {b.freq0} Hz / {b.freq1} Hz
+                  {b.modulation === '16fsk'
+                    ? `${b.freq0}–${b.freq1} Hz (16-FSK · 4 bits/sym)`
+                    : `${b.freq0} Hz / ${b.freq1} Hz`}
                 </span>
               </div>
             ))}

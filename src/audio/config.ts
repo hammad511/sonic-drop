@@ -1,4 +1,10 @@
-export type CarrierBandId = 'ultrasonic' | 'near-ultrasonic' | 'audible';
+export type CarrierBandId =
+  | 'fast-16fsk'
+  | 'ultrasonic'
+  | 'near-ultrasonic'
+  | 'audible';
+
+export type ModulationType = '2fsk' | '16fsk';
 
 export type SymbolSpeedId = 'robust' | 'standard' | 'turbo';
 
@@ -10,8 +16,11 @@ export interface CarrierBandConfig {
   id: CarrierBandId;
   name: string;
   shortName: string;
-  freq0: number; // Bit 0 frequency in Hz
-  freq1: number; // Bit 1 frequency in Hz
+  modulation: ModulationType;
+  bitsPerSymbol: 1 | 4;
+  freq0: number; // Bit 0 frequency in Hz (or lowest 16-FSK tone)
+  freq1: number; // Bit 1 frequency in Hz (or highest 16-FSK tone)
+  symbolFreqs?: readonly number[]; // 16 tone frequencies for 16-FSK
   minDisplayHz: number;
   maxDisplayHz: number;
   description: string;
@@ -27,11 +36,52 @@ export interface SymbolSpeedConfig {
   description: string;
 }
 
+/**
+ * 16 distinct audible carrier frequencies (1.6 kHz to 4.6 kHz, 200 Hz spacing)
+ * encoding 4 bits (1 hex nibble 0x0..0xF) per tone for 4x faster acoustic transfer.
+ */
+export const FSK16_FREQUENCIES: readonly number[] = [
+  1600, 1800, 2000, 2200, 2400, 2600, 2800, 3000,
+  3200, 3400, 3600, 3800, 4000, 4200, 4400, 4600,
+] as const;
+
+/**
+ * 4-nibble acoustic sync header prepended before 0xAB in 16-FSK mode.
+ * Spans lowest (0x0=1.6k) to highest (0xF=4.6k) tones for automatic slope equalization.
+ */
+export const FSK16_SYNC_PREFIX_NIBBLES: readonly number[] = [0x0, 0xf, 0x5, 0xa] as const;
+
+/**
+ * Full 6-symbol 16-FSK correlation header: [0x0, 0xF, 0x5, 0xA, 0xA, 0xB]
+ * (4-nibble sync prefix + 0xAB frame preamble nibbles).
+ */
+export const FSK16_FULL_SYNC_NIBBLES: readonly number[] = [
+  0x0, 0xf, 0x5, 0xa, 0xa, 0xb,
+] as const;
+
 export const CARRIER_BANDS: Record<CarrierBandId, CarrierBandConfig> = {
+  'fast-16fsk': {
+    id: 'fast-16fsk',
+    name: 'Fast 16-FSK (4× Speed)',
+    shortName: '1.6–4.6 kHz · 4×',
+    modulation: '16fsk',
+    bitsPerSymbol: 4,
+    freq0: 1600,
+    freq1: 4600,
+    symbolFreqs: FSK16_FREQUENCIES,
+    minDisplayHz: 1000,
+    maxDisplayHz: 5400,
+    description:
+      '16-tone multi-frequency modulation (4 bits/tone, up to 72 bps) — 4× faster for long text and X25519 handshakes.',
+    audibility: 'Audible Multi-Tone (4×)',
+    accentColor: '#FF5500',
+  },
   ultrasonic: {
     id: 'ultrasonic',
     name: 'Ultrasonic Stealth',
     shortName: '17.6 / 18.6 kHz',
+    modulation: '2fsk',
+    bitsPerSymbol: 1,
     freq0: 17600,
     freq1: 18600,
     minDisplayHz: 15500,
@@ -44,6 +94,8 @@ export const CARRIER_BANDS: Record<CarrierBandId, CarrierBandConfig> = {
     id: 'near-ultrasonic',
     name: 'Near-Ultrasonic Balanced',
     shortName: '14.5 / 15.5 kHz',
+    modulation: '2fsk',
+    bitsPerSymbol: 1,
     freq0: 14500,
     freq1: 15500,
     minDisplayHz: 12500,
@@ -56,6 +108,8 @@ export const CARRIER_BANDS: Record<CarrierBandId, CarrierBandConfig> = {
     id: 'audible',
     name: 'Audible Robust',
     shortName: '1.8 / 2.4 kHz',
+    modulation: '2fsk',
+    bitsPerSymbol: 1,
     freq0: 1800,
     freq1: 2400,
     minDisplayHz: 500,

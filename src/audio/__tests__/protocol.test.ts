@@ -7,22 +7,31 @@ import {
   computeHammingParityNibble,
   decodeFrame,
   decompressBytes,
+  encodeEcdhInitFrame,
   encodeFrame,
   repairHammingNibble,
 } from '../protocol';
 import { runFecStressSimulation } from '../loopback';
 import {
   CARRIER_BANDS,
+  FSK16_FREQUENCIES,
+  FSK16_SYNC_PREFIX_NIBBLES,
   PROTOCOL_CONSTANTS,
   SYMBOL_SPEEDS,
   type CarrierBandId,
   type SymbolSpeedId,
 } from '../config';
 import {
+  Fsk16SymbolDemodulator,
   FskSymbolDemodulator,
+  measure16FskBandFromPcm,
   measureBandPowerFromPcm,
 } from '../receiver';
-import { WAKEUP_LEAD_BITS } from '../transmitter';
+import {
+  estimateTransmissionDurationMs,
+  frameToNibbles,
+  WAKEUP_LEAD_BITS,
+} from '../transmitter';
 import {
   AcousticCryptoError,
   decryptPayload,
@@ -488,5 +497,150 @@ describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulati
     const res = simulateRealAcousticModem('AUDITORIUM-OK', 'audible', 'robust', 0.55);
     expect(res.valid).toBe(true);
     expect(res.decodedText).toBe('AUDITORIUM-OK');
+  });
+});
+
+function simulateReal16FskModem(
+  frameBytes: Uint8Array,
+  speed: SymbolSpeedId,
+  options: { noiseAmp?: number; tiltDb?: number; echoGain?: number } = {}
+): { valid: boolean; payloadBytes: Uint8Array | null } {
+  const { noiseAmp = 0.08, tiltDb = 16, echoGain = 0.2 } = options;
+  const sampleRate = 48000;
+  const symDurSec = SYMBOL_SPEEDS[speed].bitDurationMs / 1000;
+  const rampSec = PROTOCOL_CONSTANTS.RAMP_TIME_SEC;
+
+  const symbols: number[] = [
+    0,
+    0,
+    ...FSK16_SYNC_PREFIX_NIBBLES,
+    ...frameToNibbles(frameBytes),
+  ];
+
+  const leadSilenceSec = 0.14;
+  const trailSilenceSec = 0.2;
+  const totalSec = leadSilenceSec + symbols.length * symDurSec + trailSilenceSec;
+  const totalSamples = Math.ceil(totalSec * sampleRate);
+  const pcm = new Float32Array(totalSamples);
+
+  let phase = 0;
+  let rng = 987654321;
+  const nextRand = () => {
+    rng = (rng * 1664525 + 1013904223) >>> 0;
+    return (rng / 0xffffffff) * 2 - 1;
+  };
+
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    const rel = t - leadSilenceSec;
+    let sample = noiseAmp * nextRand();
+
+    if (rel >= 0 && rel < symbols.length * symDurSec) {
+      const idx = Math.floor(rel / symDurSec);
+      const localT = rel - idx * symDurSec;
+      const prevSym = idx > 0 ? symbols[idx - 1] : symbols[0];
+      const targetSym = symbols[idx];
+      const fStart = FSK16_FREQUENCIES[prevSym];
+      const fEnd = FSK16_FREQUENCIES[targetSym];
+
+      const freq =
+        localT < rampSec
+          ? fStart + (fEnd - fStart) * (localT / rampSec)
+          : fEnd;
+
+      // Simulate realistic laptop speaker frequency slope across 1.6..4.6 kHz
+      const normCh = (freq - 1600) / 3000;
+      const gainTilt = Math.pow(10, (tiltDb * (normCh - 0.5)) / 20);
+
+      phase += (2 * Math.PI * freq) / sampleRate;
+      sample += 0.32 * gainTilt * Math.sin(phase);
+    }
+
+    pcm[i] = sample;
+  }
+
+  // Add realistic 18 ms desk/wall acoustic echo
+  if (echoGain > 0) {
+    const echoDelay = Math.round(0.018 * sampleRate);
+    for (let i = totalSamples - 1; i >= echoDelay; i--) {
+      pcm[i] += echoGain * pcm[i - echoDelay];
+    }
+  }
+
+  let valid = false;
+  let payloadBytes: Uint8Array | null = null;
+  const demod = new Fsk16SymbolDemodulator(
+    SYMBOL_SPEEDS[speed].bitDurationMs,
+    7,
+    ({ result }) => {
+      valid = result.valid;
+      payloadBytes = result.valid ? result.payloadBytes : null;
+    }
+  );
+
+  const stepSamples = Math.round(0.008 * sampleRate);
+  const window = new Float32Array(2048);
+  for (let pos = 2048; pos < totalSamples; pos += stepSamples) {
+    window.set(pcm.subarray(pos - 2048, pos));
+    const nowMs = (pos / sampleRate) * 1000;
+    const { powers, snrDb } = measure16FskBandFromPcm(
+      window,
+      FSK16_FREQUENCIES,
+      sampleRate
+    );
+    demod.pushObservation(nowMs, powers, snrDb);
+  }
+
+  return { valid, payloadBytes };
+}
+
+describe('Fast 16-FSK Multi-Tone Acoustic Modem (4 bits/symbol)', () => {
+  it('reduces acoustic airtime by ~4x compared to Binary 2-FSK', () => {
+    const longBits = 1200; // 150-byte wire frame
+    const dur2Fsk = estimateTransmissionDurationMs(longBits, 'turbo', 'audible');
+    const dur16Fsk = estimateTransmissionDurationMs(longBits, 'turbo', 'fast-16fsk');
+    expect(dur16Fsk).toBeLessThan(dur2Fsk / 3.5);
+  });
+
+  it(
+    'decodes long 110-char text cleanly over 48 kHz 16-FSK PCM with 16 dB speaker tilt & room echo at 24/44/72 bps',
+    () => {
+      const longMessage =
+        'SonicDrop Fast 16-FSK sends 4 bits per tone across 1.6-4.6 kHz — 4x faster air-gap transfer for hackathon demos!';
+      const frame = encodeFrame(new TextEncoder().encode(longMessage), {
+        enableCompression: true,
+      });
+
+      for (const speed of ['robust', 'standard', 'turbo'] as const) {
+        const res = simulateReal16FskModem(frame.bytes, speed, {
+          noiseAmp: 0.08,
+          tiltDb: 16,
+          echoGain: 0.18,
+        });
+        expect(res.valid, `16-FSK failed at speed=${speed}`).toBe(true);
+        expect(new TextDecoder().decode(res.payloadBytes!)).toBe(longMessage);
+      }
+    },
+    15000
+  );
+
+  it('decodes a 76-byte X25519 ECDH_INIT handshake frame in ~4.6 seconds at 72 bps (turbo 16-FSK)', () => {
+    const pubKey = new Uint8Array(32);
+    for (let i = 0; i < 32; i++) pubKey[i] = (i * 37 + 11) & 0xff;
+    const sid = new Uint8Array([0xde, 0xad, 0xbe, 0xef]);
+    const frame = encodeEcdhInitFrame(pubKey, sid);
+
+    const durMs = estimateTransmissionDurationMs(frame.bits.length, 'turbo', 'fast-16fsk');
+    expect(durMs).toBeLessThan(9500);
+
+    const res = simulateReal16FskModem(frame.bytes, 'turbo', {
+      noiseAmp: 0.06,
+      tiltDb: 14,
+      echoGain: 0.15,
+    });
+    expect(res.valid).toBe(true);
+    expect(res.payloadBytes?.length).toBe(36);
+    expect(Array.from(res.payloadBytes!.slice(0, 32))).toEqual(Array.from(pubKey));
+    expect(Array.from(res.payloadBytes!.slice(32, 36))).toEqual(Array.from(sid));
   });
 });

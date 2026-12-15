@@ -1,5 +1,10 @@
 import { Sliders, Waves } from 'lucide-react';
-import type { CarrierBandId, SymbolSpeedId } from '../audio/config';
+import {
+  CARRIER_BANDS,
+  SYMBOL_SPEEDS,
+  type CarrierBandId,
+  type SymbolSpeedId,
+} from '../audio/config';
 
 export type WorkspaceTab = 'transmit' | 'receive' | 'loopback' | 'docs';
 
@@ -24,9 +29,10 @@ const TABS: readonly { id: WorkspaceTab; label: string }[] = [
 ];
 
 const BAND_LABELS: Record<CarrierBandId, string> = {
-  ultrasonic: '18kHz Stealth',
-  'near-ultrasonic': '15kHz Balanced',
+  'fast-16fsk': 'Fast 16-FSK (4×)',
   audible: '2.1kHz Audible',
+  'near-ultrasonic': '15kHz Balanced',
+  ultrasonic: '18kHz Stealth',
 };
 
 export function HeaderTelemetryBar({
@@ -101,7 +107,9 @@ export function HeaderTelemetryBar({
             className="h-7 rounded-[5px] border border-[#23262E] bg-[#17191E] px-2 font-mono text-[11px] font-medium text-[#F3F4F6] focus:border-[#FF5500] focus:outline-none"
             aria-label="Carrier frequency band"
           >
-            {(['ultrasonic', 'near-ultrasonic', 'audible'] as const).map((id) => (
+            {(
+              ['fast-16fsk', 'audible', 'near-ultrasonic', 'ultrasonic'] as const
+            ).map((id) => (
               <option key={id} value={id}>
                 {BAND_LABELS[id]}
               </option>
@@ -116,12 +124,8 @@ export function HeaderTelemetryBar({
           >
             {(['robust', 'standard', 'turbo'] as const).map((speedId) => {
               const active = speed === speedId;
-              const bps =
-                speedId === 'robust'
-                  ? '6 bps'
-                  : speedId === 'standard'
-                    ? '11 bps'
-                    : '18 bps';
+              const effectiveBps =
+                SYMBOL_SPEEDS[speedId].bps * CARRIER_BANDS[band].bitsPerSymbol;
               return (
                 <button
                   key={speedId}
@@ -135,7 +139,7 @@ export function HeaderTelemetryBar({
                       : 'text-[#7C8290] hover:text-[#F3F4F6]'
                   }`}
                 >
-                  {bps}
+                  {effectiveBps} bps
                 </button>
               );
             })}

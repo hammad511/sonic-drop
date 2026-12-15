@@ -211,15 +211,26 @@ function buildCalibrationReport(
     ).toFixed(1)
   );
 
+  const fast16Score = Number(
+    Math.min(
+      findSnrAt(points, 1800),
+      findSnrAt(points, 2400),
+      findSnrAt(points, 4800)
+    ).toFixed(1)
+  );
+
   let recommendedBand: CarrierBandId = 'audible';
   let summary = '';
 
   if (sampleRate >= 44100 && ultrasonicScore >= 12) {
     recommendedBand = 'ultrasonic';
-    summary = `Strong ultrasonic response (${ultrasonicScore} dB min SNR at 17.6–18.6 kHz). Ultrasonic Stealth is optimal for silent room transfers.`;
+    summary = `Strong ultrasonic response (${ultrasonicScore} dB min SNR at 17.6–18.6 kHz). Ultrasonic Stealth is optimal for silent room transfers, or use Fast 16-FSK (${fast16Score} dB) for 4× speed.`;
   } else if (nearUltrasonicScore >= 10) {
     recommendedBand = 'near-ultrasonic';
-    summary = `High-frequency roll-off detected above 17 kHz; Near-Ultrasonic Balanced (${nearUltrasonicScore} dB SNR at 14.5–15.5 kHz) offers the best stealth/reliability tradeoff.`;
+    summary = `High-frequency roll-off detected above 17 kHz; Near-Ultrasonic Balanced (${nearUltrasonicScore} dB SNR) or Fast 16-FSK (${fast16Score} dB SNR) are recommended.`;
+  } else if (fast16Score >= 15) {
+    recommendedBand = 'fast-16fsk';
+    summary = `Hardware attenuates ultrasonic bands (${ultrasonicScore} dB), but 1.6–4.8 kHz is crystal clear (${fast16Score} dB SNR). Fast 16-FSK (4× speed, up to 72 bps) is optimal!`;
   } else {
     recommendedBand = 'audible';
     summary = `Hardware attenuates ultrasonic bands (${ultrasonicScore} dB). Audible Robust (${audibleScore} dB SNR at 1.8–2.4 kHz) is recommended for guaranteed decoding.`;
@@ -234,6 +245,7 @@ function buildCalibrationReport(
     sampleRate,
     points,
     bandScores: {
+      'fast-16fsk': fast16Score,
       ultrasonic: ultrasonicScore,
       'near-ultrasonic': nearUltrasonicScore,
       audible: audibleScore,

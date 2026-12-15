@@ -209,8 +209,10 @@ export function CalibrationModal({
               </div>
 
               {/* Band Scorecard */}
-              <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
-                {(['ultrasonic', 'near-ultrasonic', 'audible'] as const).map((bandId) => {
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                {(
+                  ['fast-16fsk', 'audible', 'near-ultrasonic', 'ultrasonic'] as const
+                ).map((bandId) => {
                   const cfg = CARRIER_BANDS[bandId];
                   const score = report.bandScores[bandId];
                   const isRec = report.recommendedBand === bandId;

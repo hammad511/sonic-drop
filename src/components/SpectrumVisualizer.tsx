@@ -115,32 +115,49 @@ export function SpectrumVisualizer({
         specCtx.fillText(`${(hz / 1000).toFixed(1)}k`, x + 3, specH - 6);
       }
 
-      specCtx.fillStyle = 'rgba(243, 244, 246, 0.04)';
-      specCtx.fillRect(x0 - 9, 0, 18, specH);
-      specCtx.fillStyle = 'rgba(255, 85, 0, 0.08)';
-      specCtx.fillRect(x1 - 9, 0, 18, specH);
+      if (bandCfg.modulation === '16fsk' && bandCfg.symbolFreqs) {
+        bandCfg.symbolFreqs.forEach((hz, idx) => {
+          const sx = freqToX(hz);
+          specCtx.strokeStyle =
+            idx % 4 === 0 ? 'rgba(255, 85, 0, 0.55)' : 'rgba(124, 130, 144, 0.25)';
+          specCtx.lineWidth = 1;
+          specCtx.beginPath();
+          specCtx.moveTo(sx, 16);
+          specCtx.lineTo(sx, specH);
+          specCtx.stroke();
 
-      specCtx.setLineDash([4, 3]);
-      specCtx.strokeStyle = '#7C8290';
-      specCtx.lineWidth = 1.25;
-      specCtx.beginPath();
-      specCtx.moveTo(x0, 0);
-      specCtx.lineTo(x0, specH);
-      specCtx.stroke();
+          specCtx.font = '600 9px JetBrains Mono, monospace';
+          specCtx.fillStyle = idx % 2 === 0 ? '#FF5500' : '#7C8290';
+          specCtx.fillText(idx.toString(16).toUpperCase(), sx - 3, 12);
+        });
+      } else {
+        specCtx.fillStyle = 'rgba(243, 244, 246, 0.04)';
+        specCtx.fillRect(x0 - 9, 0, 18, specH);
+        specCtx.fillStyle = 'rgba(255, 85, 0, 0.08)';
+        specCtx.fillRect(x1 - 9, 0, 18, specH);
 
-      specCtx.strokeStyle = '#FF5500';
-      specCtx.lineWidth = 1.5;
-      specCtx.beginPath();
-      specCtx.moveTo(x1, 0);
-      specCtx.lineTo(x1, specH);
-      specCtx.stroke();
-      specCtx.setLineDash([]);
+        specCtx.setLineDash([4, 3]);
+        specCtx.strokeStyle = '#7C8290';
+        specCtx.lineWidth = 1.25;
+        specCtx.beginPath();
+        specCtx.moveTo(x0, 0);
+        specCtx.lineTo(x0, specH);
+        specCtx.stroke();
 
-      specCtx.font = '600 10px JetBrains Mono, monospace';
-      specCtx.fillStyle = '#F3F4F6';
-      specCtx.fillText(`F0 · ${(bandCfg.freq0 / 1000).toFixed(1)}k`, x0 + 5, 14);
-      specCtx.fillStyle = '#FF5500';
-      specCtx.fillText(`F1 · ${(bandCfg.freq1 / 1000).toFixed(1)}k`, x1 + 5, 14);
+        specCtx.strokeStyle = '#FF5500';
+        specCtx.lineWidth = 1.5;
+        specCtx.beginPath();
+        specCtx.moveTo(x1, 0);
+        specCtx.lineTo(x1, specH);
+        specCtx.stroke();
+        specCtx.setLineDash([]);
+
+        specCtx.font = '600 10px JetBrains Mono, monospace';
+        specCtx.fillStyle = '#F3F4F6';
+        specCtx.fillText(`F0 · ${(bandCfg.freq0 / 1000).toFixed(1)}k`, x0 + 5, 14);
+        specCtx.fillStyle = '#FF5500';
+        specCtx.fillText(`F1 · ${(bandCfg.freq1 / 1000).toFixed(1)}k`, x1 + 5, 14);
+      }
     };
 
     if (!active) {
@@ -308,10 +325,16 @@ export function SpectrumVisualizer({
           </span>
         </div>
         <div className="flex items-center gap-3 font-mono text-[10px] text-[#7C8290]">
-          <span>F0: {(bandCfg.freq0 / 1000).toFixed(1)} kHz</span>
-          <span className="text-[#FF5500]">
-            F1: {(bandCfg.freq1 / 1000).toFixed(1)} kHz
-          </span>
+          {bandCfg.modulation === '16fsk' ? (
+            <span className="text-[#FF5500]">16-FSK: 1.6–4.6 kHz (4 bits/sym)</span>
+          ) : (
+            <>
+              <span>F0: {(bandCfg.freq0 / 1000).toFixed(1)} kHz</span>
+              <span className="text-[#FF5500]">
+                F1: {(bandCfg.freq1 / 1000).toFixed(1)} kHz
+              </span>
+            </>
+          )}
           <span>FFT: 2048</span>
         </div>
       </div>
