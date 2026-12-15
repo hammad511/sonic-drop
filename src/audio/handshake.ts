@@ -112,6 +112,10 @@ export async function listenForAckChirp(
     analyser.fftSize = PROTOCOL_CONSTANTS.FFT_SIZE;
     analyser.smoothingTimeConstant = 0.1;
     src.connect(analyser);
+    const silentSink = ctx.createGain();
+    silentSink.gain.setValueAtTime(0, ctx.currentTime);
+    analyser.connect(silentSink);
+    silentSink.connect(ctx.destination);
 
     const fft = new Float32Array(analyser.frequencyBinCount);
     let sawFirstToneAt: number | null = null;

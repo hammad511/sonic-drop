@@ -60,8 +60,7 @@ export function freqToBin(
 }
 
 /**
- * Measures peak magnitude (dBFS) within ±1 bin of target frequency to handle
- * slight hardware clock tolerance between transmitting and receiving devices.
+ * Measures peak magnitude (dBFS) within ±1 bin of target frequency (used by ACK & Calibrator).
  */
 export function measureCarrierDb(
   fftData: Float32Array,
@@ -84,8 +83,7 @@ export function measureCarrierDb(
 }
 
 /**
- * Estimates local ambient noise floor (dBFS) from adjacent bins around the two carriers,
- * excluding the carrier bins themselves.
+ * Estimates local ambient noise floor (dBFS) from adjacent FFT bins around the two carriers.
  */
 export function measureLocalNoiseFloorDb(
   fftData: Float32Array,
@@ -110,14 +108,453 @@ export function measureLocalNoiseFloorDb(
 
   if (samples.length === 0) return -110;
   samples.sort((a, b) => a - b);
-  // Median noise floor resists narrowband interference spikes
   return samples[Math.floor(samples.length / 2)];
 }
 
+// Precomputed Hann window for short-window Goertzel demodulation (512 samples ≈ 10.67 ms @ 48 kHz)
+const GOERTZEL_WINDOW_SIZE = 512;
+const HANN_WINDOW = new Float32Array(GOERTZEL_WINDOW_SIZE);
+for (let i = 0; i < GOERTZEL_WINDOW_SIZE; i++) {
+  HANN_WINDOW[i] = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (GOERTZEL_WINDOW_SIZE - 1)));
+}
+
 /**
- * Real-time FSK Acoustic Receiver powered by Web Audio AnalyserNode (fftSize=2048).
- * Features explicit mic DSP bypass, live SNR telemetry, preamble lock, debounce,
- * and edge-tracked clock-drift recovery.
+ * Exact Hann-windowed Goertzel power detector (dBFS) over the most recent
+ * `GOERTZEL_WINDOW_SIZE` PCM samples. Provides ~10.7 ms time resolution with
+ * zero FFT bin-quantization loss and -31.5 dB sidelobe suppression.
+ */
+export function measureGoertzelDb(
+  pcmSamples: Float32Array,
+  targetHz: number,
+  sampleRate: number
+): number {
+  const n = Math.min(GOERTZEL_WINDOW_SIZE, pcmSamples.length);
+  if (n < 64) return -140;
+
+  const start = pcmSamples.length - n;
+  const omega = (2 * Math.PI * targetHz) / sampleRate;
+  const coeff = 2 * Math.cos(omega);
+
+  let s1 = 0;
+  let s2 = 0;
+  for (let i = 0; i < n; i++) {
+    const windowed = pcmSamples[start + i] * HANN_WINDOW[i];
+    const s0 = windowed + coeff * s1 - s2;
+    s2 = s1;
+    s1 = s0;
+  }
+
+  const power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+  // Normalize by coherent Hann window gain (0.5 * n / 2)^2 = (n / 4)^2
+  const normScale = (n * 0.25) * (n * 0.25);
+  const normalizedPower = Math.max(power / normScale, 1e-14);
+  return 10 * Math.log10(normalizedPower);
+}
+
+/**
+ * Measures carrier F0, carrier F1, and median adjacent noise floor directly from PCM samples.
+ */
+export function measureBandPowerFromPcm(
+  pcmSamples: Float32Array,
+  freq0Hz: number,
+  freq1Hz: number,
+  sampleRate: number
+): { bit0Db: number; bit1Db: number; noiseFloorDb: number; snrDb: number } {
+  const nyquist = sampleRate * 0.5;
+  const bit0Db = measureGoertzelDb(pcmSamples, freq0Hz, sampleRate);
+  const bit1Db = measureGoertzelDb(pcmSamples, freq1Hz, sampleRate);
+
+  // Sample 4 adjacent off-carrier reference frequencies for robust local noise-floor estimation
+  const lowFreq = Math.min(freq0Hz, freq1Hz);
+  const highFreq = Math.max(freq0Hz, freq1Hz);
+  const refFreqs = [
+    Math.max(250, lowFreq - 480),
+    Math.max(250, lowFreq - 320),
+    Math.min(nyquist - 250, highFreq + 320),
+    Math.min(nyquist - 250, highFreq + 480),
+  ];
+
+  const noiseVals = refFreqs
+    .map((f) => measureGoertzelDb(pcmSamples, f, sampleRate))
+    .sort((a, b) => a - b);
+  const noiseFloorDb = (noiseVals[1] + noiseVals[2]) * 0.5;
+  const peakDb = Math.max(bit0Db, bit1Db);
+  const snrDb = Math.max(0, peakDb - noiseFloorDb);
+
+  return { bit0Db, bit1Db, noiseFloorDb, snrDb };
+}
+
+interface SoftObservation {
+  t: number; // timestamp in ms
+  soft: number; // bit1Db - bit0Db clamped to [-24, 24]
+  snrDb: number;
+}
+
+export interface DemodulatorFrameCallback {
+  (event: {
+    result: DecodedFrameResult;
+    avgSnrDb: number;
+    latencyMs: number;
+  }): void;
+}
+
+/**
+ * Pure, testable soft-decision FSK symbol synchronizer with:
+ * - Peak-tracked 8-bit matched-filter preamble correlator (0xAB = 10101011)
+ * - Center-60% matched-filter integration per symbol (rejects transition ramps & echoes)
+ * - Zero-crossing proportional clock-drift recovery
+ */
+export class FskSymbolDemodulator {
+  private bitDurMs: number;
+  private snrThresholdDb: number;
+  private onDecoded: DemodulatorFrameCallback;
+
+  private state: ReceiverState = 'IDLE';
+  private stateFlashUntil = 0;
+  private observations: SoftObservation[] = [];
+
+  // Preamble peak-tracking state
+  private bestPreambleScore = -Infinity;
+  private bestPreambleEndMs = 0;
+
+  // Active frame decoding state
+  private frameStartMs = 0;
+  private dataOriginMs = 0; // Exact timestamp where Bit 0 of Flags begins
+  private nextDataBitIdx = 0; // 0 = first bit after 8-bit preamble
+  private decodedBits: number[] = [];
+  private recentBits: number[] = [];
+  private expectedTotalBits = 0;
+  private snrSum = 0;
+  private snrCount = 0;
+  private consecutiveLowSnrBits = 0;
+  private clockDriftMs = 0;
+
+  constructor(
+    bitDurMs: number,
+    snrThresholdDb: number,
+    onDecoded: DemodulatorFrameCallback
+  ) {
+    this.bitDurMs = bitDurMs;
+    this.snrThresholdDb = snrThresholdDb;
+    this.onDecoded = onDecoded;
+  }
+
+  public configure(bitDurMs: number, snrThresholdDb: number): void {
+    const speedChanged = Math.abs(this.bitDurMs - bitDurMs) > 0.1;
+    this.bitDurMs = bitDurMs;
+    this.snrThresholdDb = snrThresholdDb;
+    if (speedChanged) {
+      this.reset();
+    }
+  }
+
+  public setSnrThreshold(db: number): void {
+    this.snrThresholdDb = db;
+  }
+
+  public reset(): void {
+    this.state = 'IDLE';
+    this.observations = [];
+    this.bestPreambleScore = -Infinity;
+    this.bestPreambleEndMs = 0;
+    this.frameStartMs = 0;
+    this.dataOriginMs = 0;
+    this.nextDataBitIdx = 0;
+    this.decodedBits = [];
+    this.expectedTotalBits = 0;
+    this.snrSum = 0;
+    this.snrCount = 0;
+    this.consecutiveLowSnrBits = 0;
+    this.clockDriftMs = 0;
+  }
+
+  public getState(): ReceiverState {
+    return this.state;
+  }
+
+  public getRecentBits(): number[] {
+    return [...this.recentBits];
+  }
+
+  public getDecodedBitCount(): number {
+    return this.decodedBits.length;
+  }
+
+  public getExpectedTotalBits(): number {
+    return this.expectedTotalBits;
+  }
+
+  public getClockDriftMs(): number {
+    return this.clockDriftMs;
+  }
+
+  /**
+   * Feeds a single Goertzel observation into the synchronizer state machine.
+   */
+  public pushObservation(
+    nowMs: number,
+    bit0Db: number,
+    bit1Db: number,
+    snrDb: number
+  ): void {
+    const soft = Math.max(-24, Math.min(24, bit1Db - bit0Db));
+    this.observations.push({ t: nowMs, soft, snrDb });
+
+    // Retain ~12 bit periods of rolling soft history
+    const retentionMs = Math.max(1400, this.bitDurMs * 13);
+    const cutoff = nowMs - retentionMs;
+    while (this.observations.length > 0 && this.observations[0].t < cutoff) {
+      this.observations.shift();
+    }
+
+    // Clear VERIFIED / CRC_ERROR latch after 1.5s
+    if (
+      (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') &&
+      nowMs >= this.stateFlashUntil
+    ) {
+      this.reset();
+    }
+
+    if (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') {
+      return;
+    }
+
+    if (this.state === 'IDLE' || this.state === 'PREAMBLE_LOCK') {
+      this.evaluatePreambleSearch(nowMs, snrDb);
+    } else if (this.state === 'DECODING') {
+      this.decodeAvailableBits(nowMs);
+    }
+  }
+
+  private averageWindow(
+    startMs: number,
+    endMs: number
+  ): { avgSoft: number; avgSnr: number; count: number } {
+    let softSum = 0;
+    let snrSum = 0;
+    let count = 0;
+
+    for (let i = this.observations.length - 1; i >= 0; i--) {
+      const obs = this.observations[i];
+      if (obs.t > endMs) continue;
+      if (obs.t < startMs) break;
+      softSum += obs.soft;
+      snrSum += obs.snrDb;
+      count++;
+    }
+
+    if (count === 0) {
+      return { avgSoft: 0, avgSnr: 0, count: 0 };
+    }
+    return {
+      avgSoft: softSum / count,
+      avgSnr: snrSum / count,
+      count,
+    };
+  }
+
+  /**
+   * Evaluates soft matched-filter correlation against the 8-bit 0xAB (10101011) preamble
+   * and locks onto the exact correlation peak timestamp.
+   */
+  private evaluatePreambleSearch(nowMs: number, currentSnrDb: number): void {
+    const bitDur = this.bitDurMs;
+    const expected = PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS;
+
+    if (currentSnrDb >= this.snrThresholdDb) {
+      this.state = 'PREAMBLE_LOCK';
+    } else if (this.bestPreambleScore === -Infinity) {
+      this.state = 'IDLE';
+    }
+
+    // Candidate preamble end is slightly behind `nowMs` so center-60% of bit 7 is complete
+    const candidateEnd = nowMs - bitDur * 0.12;
+    const earliestNeeded = candidateEnd - 8 * bitDur;
+    if (
+      this.observations.length === 0 ||
+      this.observations[0].t > earliestNeeded + bitDur * 0.25
+    ) {
+      return;
+    }
+
+    let allBitsMatched = true;
+    let score = 0;
+    let totalSnr = 0;
+
+    for (let k = 0; k < 8; k++) {
+      const bitStart = candidateEnd - (8 - k) * bitDur;
+      const winStart = bitStart + bitDur * 0.22;
+      const winEnd = bitStart + bitDur * 0.78;
+      const stats = this.averageWindow(winStart, winEnd);
+
+      if (stats.count === 0 || stats.avgSnr < this.snrThresholdDb * 0.65) {
+        allBitsMatched = false;
+        break;
+      }
+
+      const signed = expected[k] === 1 ? stats.avgSoft : -stats.avgSoft;
+      if (signed < 2.2) {
+        allBitsMatched = false;
+        break;
+      }
+
+      score += signed;
+      totalSnr += stats.avgSnr;
+    }
+
+    if (allBitsMatched) {
+      if (score >= this.bestPreambleScore) {
+        this.bestPreambleScore = score;
+        this.bestPreambleEndMs = candidateEnd;
+      }
+    }
+
+    // Once we have seen a valid preamble correlation and passed its peak by ~0.35 bit periods, lock!
+    if (
+      this.bestPreambleScore > -Infinity &&
+      (nowMs - this.bestPreambleEndMs >= bitDur * 0.42 ||
+        (!allBitsMatched && nowMs - this.bestPreambleEndMs >= bitDur * 0.2))
+    ) {
+      this.state = 'DECODING';
+      this.frameStartMs = this.bestPreambleEndMs - 8 * bitDur;
+      this.dataOriginMs = this.bestPreambleEndMs;
+      this.nextDataBitIdx = 0;
+      this.decodedBits = [...PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS];
+      this.expectedTotalBits = 32; // Header (24) + CRC (8) until Length byte arrives
+      this.snrSum = totalSnr > 0 ? totalSnr : currentSnrDb * 8;
+      this.snrCount = 8;
+      this.consecutiveLowSnrBits = 0;
+      this.clockDriftMs = 0;
+
+      for (const b of PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS) {
+        this.pushRecentBit(b);
+      }
+
+      this.bestPreambleScore = -Infinity;
+      this.bestPreambleEndMs = 0;
+
+      // Immediately process any data bits that already elapsed during peak confirmation
+      this.decodeAvailableBits(nowMs);
+    }
+  }
+
+  private decodeAvailableBits(nowMs: number): void {
+    const bitDur = this.bitDurMs;
+
+    while (this.state === 'DECODING') {
+      const bitStart = this.dataOriginMs + this.nextDataBitIdx * bitDur;
+      const readyTime = bitStart + bitDur * 0.85;
+      if (nowMs < readyTime) {
+        break;
+      }
+
+      // Integrate over the center 60% of the symbol window (avoids 4ms ramp edges & echo smear)
+      const winStart = bitStart + bitDur * 0.2;
+      const winEnd = bitStart + bitDur * 0.8;
+      const stats = this.averageWindow(winStart, winEnd);
+
+      const bit: 0 | 1 = stats.avgSoft >= 0 ? 1 : 0;
+
+      // Dropout protection if transmitter stopped mid-frame
+      if (stats.avgSnr < Math.max(2.5, this.snrThresholdDb * 0.35)) {
+        this.consecutiveLowSnrBits++;
+        if (this.consecutiveLowSnrBits >= 8) {
+          this.reset();
+          return;
+        }
+      } else {
+        this.consecutiveLowSnrBits = 0;
+      }
+
+      // Proportional zero-crossing clock-drift tracking on 0 <-> 1 transitions
+      const prevBit = this.decodedBits[this.decodedBits.length - 1];
+      if (prevBit !== undefined && bit !== prevBit) {
+        const edgeError = this.findZeroCrossingError(bitStart);
+        if (edgeError !== null && Math.abs(edgeError) <= bitDur * 0.32) {
+          const nudge = Math.max(
+            -bitDur * 0.12,
+            Math.min(bitDur * 0.12, edgeError * 0.32)
+          );
+          this.dataOriginMs += nudge;
+          this.clockDriftMs = edgeError;
+        }
+      }
+
+      this.decodedBits.push(bit);
+      this.pushRecentBit(bit);
+      this.snrSum += stats.avgSnr;
+      this.snrCount++;
+      this.nextDataBitIdx++;
+
+      // After Preamble (8) + Flags (8) + Length (8) = 24 bits, compute exact total frame bits
+      if (this.decodedBits.length === 24) {
+        const headerBytes = bitsToBytes(this.decodedBits);
+        const payloadLen = headerBytes[2];
+        const totalBytes = 4 + payloadLen * 2;
+        this.expectedTotalBits = totalBytes * 8;
+      }
+
+      if (
+        this.expectedTotalBits >= 32 &&
+        this.decodedBits.length >= this.expectedTotalBits
+      ) {
+        const frameBytes = bitsToBytes(this.decodedBits);
+        const result = decodeFrame(frameBytes);
+        const avgSnrDb =
+          this.snrCount > 0 ? Number((this.snrSum / this.snrCount).toFixed(1)) : 0;
+        const latencyMs = Math.max(0, Math.round(nowMs - this.frameStartMs));
+
+        this.state = result.valid ? 'VERIFIED' : 'CRC_ERROR';
+        this.stateFlashUntil = nowMs + 1500;
+        this.observations = [];
+
+        this.onDecoded({ result, avgSnrDb, latencyMs });
+        return;
+      }
+    }
+  }
+
+  /**
+   * Finds the linearly interpolated timestamp where `soft` crossed 0 near `expectedBoundaryMs`.
+   */
+  private findZeroCrossingError(expectedBoundaryMs: number): number | null {
+    const searchRadius = this.bitDurMs * 0.35;
+    const minT = expectedBoundaryMs - searchRadius;
+    const maxT = expectedBoundaryMs + searchRadius;
+
+    let bestError: number | null = null;
+    for (let i = 1; i < this.observations.length; i++) {
+      const a = this.observations[i - 1];
+      const b = this.observations[i];
+      if (b.t < minT) continue;
+      if (a.t > maxT) break;
+
+      if ((a.soft <= 0 && b.soft > 0) || (a.soft >= 0 && b.soft < 0)) {
+        const span = b.soft - a.soft;
+        const frac = span !== 0 ? -a.soft / span : 0.5;
+        const crossT = a.t + frac * (b.t - a.t);
+        const err = crossT - expectedBoundaryMs;
+        if (bestError === null || Math.abs(err) < Math.abs(bestError)) {
+          bestError = err;
+        }
+      }
+    }
+    return bestError;
+  }
+
+  private pushRecentBit(bit: 0 | 1): void {
+    this.recentBits.push(bit);
+    if (this.recentBits.length > 64) {
+      this.recentBits.shift();
+    }
+  }
+}
+
+/**
+ * Real-time FSK Acoustic Receiver powered by Web Audio AnalyserNode:
+ * - 2048-pt FFT spectrum for live visualizer
+ * - 512-sample (~10.7ms) Hann-windowed Goertzel detector + matched-filter preamble lock
+ * - Zero-gain silent sink to prevent browser audio graph suspension
  */
 export class AcousticReceiver {
   private audioCtx: AudioContext | null = null;
@@ -125,9 +562,15 @@ export class AcousticReceiver {
   private mediaStream: MediaStream | null = null;
   private sourceNode: AudioNode | null = null;
   private analyser: AnalyserNode | null = null;
+  private silentSink: GainNode | null = null;
+
   private fftBuffer: Float32Array<ArrayBuffer> = new Float32Array(
     new ArrayBuffer(PROTOCOL_CONSTANTS.FFT_SIZE * 2)
   );
+  private timeBuffer: Float32Array<ArrayBuffer> = new Float32Array(
+    new ArrayBuffer(PROTOCOL_CONSTANTS.FFT_SIZE * 4)
+  );
+
   private pollTimer: number | null = null;
   private running = false;
 
@@ -138,22 +581,7 @@ export class AcousticReceiver {
   private onPacket?: (packet: ReceivedPacketEvent) => void;
   private onError?: (error: Error) => void;
 
-  // Synchronizer state machine variables
-  private state: ReceiverState = 'IDLE';
-  private stateFlashUntil = 0;
-  private lastRawBit: 0 | 1 | null = null;
-  private debounceCount = 0;
-  private stableBit: 0 | 1 | null = null;
-  private nextSampleTime = 0;
-  private frameStartTime = 0;
-  private clockDriftMs = 0;
-
-  private preambleShiftReg: number[] = [];
-  private decodedBits: number[] = [];
-  private recentBits: number[] = [];
-  private expectedTotalBits = 0;
-  private snrAccumulator = 0;
-  private snrSampleCount = 0;
+  private demodulator: FskSymbolDemodulator;
   private lastTelemetryEmit = 0;
 
   constructor(options: AcousticReceiverOptions) {
@@ -163,19 +591,40 @@ export class AcousticReceiver {
     this.onTelemetry = options.onTelemetry;
     this.onPacket = options.onPacket;
     this.onError = options.onError;
+
+    this.demodulator = new FskSymbolDemodulator(
+      SYMBOL_SPEEDS[this.speed].bitDurationMs,
+      this.snrThresholdDb,
+      ({ result, avgSnrDb, latencyMs }) => {
+        this.onPacket?.({
+          id: `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: Date.now(),
+          band: this.band,
+          speed: this.speed,
+          snrDb: avgSnrDb,
+          latencyMs,
+          result,
+        });
+      }
+    );
   }
 
   public updateConfig(band: CarrierBandId, speed: SymbolSpeedId): void {
-    const changed = this.band !== band || this.speed !== speed;
+    const bandChanged = this.band !== band;
     this.band = band;
     this.speed = speed;
-    if (changed) {
-      this.resetSyncState();
+    this.demodulator.configure(
+      SYMBOL_SPEEDS[speed].bitDurationMs,
+      this.snrThresholdDb
+    );
+    if (bandChanged) {
+      this.demodulator.reset();
     }
   }
 
   public setSnrThreshold(db: number): void {
     this.snrThresholdDb = db;
+    this.demodulator.setSnrThreshold(db);
   }
 
   public getAnalyser(): AnalyserNode | null {
@@ -191,7 +640,7 @@ export class AcousticReceiver {
   }
 
   /**
-   * Starts microphone capture with browser audio processing explicitly disabled.
+   * Starts microphone capture with browser voice DSP explicitly disabled.
    */
   public async startMicrophone(): Promise<{ sampleRate: number }> {
     if (this.running) {
@@ -246,22 +695,33 @@ export class AcousticReceiver {
 
     const analyser = audioCtx.createAnalyser();
     analyser.fftSize = PROTOCOL_CONSTANTS.FFT_SIZE;
-    analyser.smoothingTimeConstant = 0.12;
+    analyser.smoothingTimeConstant = 0.2;
     analyser.minDecibels = -125;
     analyser.maxDecibels = -5;
 
     sourceNode.connect(analyser);
+
+    // Connect a muted 0-gain sink to destination so Chromium/Safari never suspend pull processing
+    const silentSink = audioCtx.createGain();
+    silentSink.gain.setValueAtTime(0, audioCtx.currentTime);
+    analyser.connect(silentSink);
+    silentSink.connect(audioCtx.destination);
+
     this.analyser = analyser;
+    this.silentSink = silentSink;
     this.fftBuffer = new Float32Array(
       new ArrayBuffer(analyser.frequencyBinCount * 4)
     );
+    this.timeBuffer = new Float32Array(
+      new ArrayBuffer(analyser.fftSize * 4)
+    );
     this.running = true;
-    this.resetSyncState();
+    this.demodulator.reset();
 
-    // High-resolution 10ms DSP sampling loop (independent of background tab RAF throttling)
+    // 8ms high-resolution sampling loop (~125 Hz)
     this.pollTimer = window.setInterval(() => {
       this.processFrame();
-    }, 10);
+    }, 8);
   }
 
   public stop(): void {
@@ -273,6 +733,7 @@ export class AcousticReceiver {
     try {
       this.sourceNode?.disconnect();
       this.analyser?.disconnect();
+      this.silentSink?.disconnect();
     } catch {
       // Ignore disconnect errors
     }
@@ -286,162 +747,43 @@ export class AcousticReceiver {
     this.audioCtx = null;
     this.sourceNode = null;
     this.analyser = null;
-    this.resetSyncState();
-  }
-
-  private resetSyncState(): void {
-    this.state = 'IDLE';
-    this.lastRawBit = null;
-    this.debounceCount = 0;
-    this.stableBit = null;
-    this.nextSampleTime = 0;
-    this.clockDriftMs = 0;
-    this.preambleShiftReg = [];
-    this.decodedBits = [];
-    this.expectedTotalBits = 0;
-    this.snrAccumulator = 0;
-    this.snrSampleCount = 0;
+    this.silentSink = null;
+    this.demodulator.reset();
   }
 
   private processFrame(): void {
     if (!this.running || !this.analyser || !this.audioCtx) return;
 
     const now = performance.now();
-    this.analyser.getFloatFrequencyData(this.fftBuffer);
+    this.analyser.getFloatTimeDomainData(this.timeBuffer);
 
     const bandCfg = CARRIER_BANDS[this.band];
-    const speedCfg = SYMBOL_SPEEDS[this.speed];
-    const bitDurMs = speedCfg.bitDurationMs;
     const sampleRate = this.audioCtx.sampleRate;
     const fftSize = this.analyser.fftSize;
 
-    const bit0Db = measureCarrierDb(this.fftBuffer, bandCfg.freq0, sampleRate, fftSize);
-    const bit1Db = measureCarrierDb(this.fftBuffer, bandCfg.freq1, sampleRate, fftSize);
-    const noiseFloorDb = measureLocalNoiseFloorDb(
-      this.fftBuffer,
+    const { bit0Db, bit1Db, noiseFloorDb, snrDb } = measureBandPowerFromPcm(
+      this.timeBuffer,
       bandCfg.freq0,
       bandCfg.freq1,
-      sampleRate,
-      fftSize
+      sampleRate
     );
 
-    const peakDb = Math.max(bit0Db, bit1Db);
-    const snrDb = Math.max(0, peakDb - noiseFloorDb);
-    const carrierSeparationDb = Math.abs(bit1Db - bit0Db);
+    this.demodulator.pushObservation(now, bit0Db, bit1Db, snrDb);
 
-    // Debounced bit classification
-    let dominantBit: 0 | 1 | null = null;
-    if (snrDb >= this.snrThresholdDb && carrierSeparationDb >= 2.5) {
-      dominantBit = bit1Db > bit0Db ? 1 : 0;
-    }
-
-    const prevStableBit = this.stableBit;
-    if (dominantBit !== null) {
-      if (dominantBit === this.lastRawBit) {
-        this.debounceCount++;
-        if (this.debounceCount >= 2) {
-          this.stableBit = dominantBit;
-        }
-      } else {
-        this.lastRawBit = dominantBit;
-        this.debounceCount = 1;
-      }
-    } else {
-      this.lastRawBit = null;
-      this.debounceCount = 0;
-    }
-
-    const bitTransitioned =
-      this.stableBit !== null &&
-      prevStableBit !== null &&
-      this.stableBit !== prevStableBit;
-
-    // Clear brief VERIFIED / CRC_ERROR display latch after 1.6s
-    if (
-      (this.state === 'VERIFIED' || this.state === 'CRC_ERROR') &&
-      now >= this.stateFlashUntil
-    ) {
-      this.resetSyncState();
-    }
-
-    // State machine: IDLE -> PREAMBLE_LOCK -> DECODING -> VERIFIED/CRC_ERROR
-    if (this.state === 'IDLE') {
-      // Wait for leading Bit 1 of Sync Preamble (10101011)
-      if (this.stableBit === 1 && snrDb >= this.snrThresholdDb) {
-        this.state = 'PREAMBLE_LOCK';
-        this.frameStartTime = now;
-        this.preambleShiftReg = [1];
-        this.pushRecentBit(1);
-        // Sample center of next bit
-        this.nextSampleTime = now + bitDurMs * 1.45;
-        this.snrAccumulator = snrDb;
-        this.snrSampleCount = 1;
-      }
-    } else if (this.state === 'PREAMBLE_LOCK' || this.state === 'DECODING') {
-      // Clock-drift recovery: re-center sampling clock on detected bit edges
-      if (bitTransitioned) {
-        const idealNext = now + bitDurMs * 0.5;
-        const errorMs = idealNext - this.nextSampleTime;
-        // Only apply drift correction if transition is reasonably close to expected boundary
-        if (Math.abs(errorMs) <= bitDurMs * 0.35) {
-          this.nextSampleTime += errorMs * 0.45;
-          this.clockDriftMs = errorMs;
-        }
-      }
-
-      // Timeout protection if carrier drops out completely for > 4 bit periods
-      if (dominantBit === null && now - this.nextSampleTime > bitDurMs * 3.5) {
-        this.resetSyncState();
-      } else if (now >= this.nextSampleTime) {
-        // Sample current symbol
-        const sampledBit: 0 | 1 =
-          dominantBit !== null ? dominantBit : bit1Db >= bit0Db ? 1 : 0;
-        this.nextSampleTime += bitDurMs;
-        this.snrAccumulator += snrDb;
-        this.snrSampleCount++;
-        this.pushRecentBit(sampledBit);
-
-        if (this.state === 'PREAMBLE_LOCK') {
-          this.preambleShiftReg.push(sampledBit);
-          if (this.preambleShiftReg.length > 8) {
-            this.preambleShiftReg.shift();
-          }
-
-          if (this.matchesPreamble(this.preambleShiftReg)) {
-            this.state = 'DECODING';
-            this.decodedBits = [...PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS];
-            this.expectedTotalBits = 32; // Minimum header (24) + CRC (8) until Length arrives
-          } else if (now - this.frameStartTime > bitDurMs * 18) {
-            // False trigger timeout
-            this.resetSyncState();
-          }
-        } else if (this.state === 'DECODING') {
-          this.decodedBits.push(sampledBit);
-
-          // Once we have Preamble (8) + Flags (8) + Length (8) = 24 bits, compute exact total frame bits
-          if (this.decodedBits.length === 24) {
-            const headerBytes = bitsToBytes(this.decodedBits);
-            const payloadLen = headerBytes[2];
-            // Total bytes = 1(Preamble) + 1(Flags) + 1(Len) + payloadLen + payloadLen(FEC) + 1(CRC)
-            const totalBytes = 4 + payloadLen * 2;
-            this.expectedTotalBits = totalBytes * 8;
-          }
-
-          if (
-            this.expectedTotalBits >= 32 &&
-            this.decodedBits.length >= this.expectedTotalBits
-          ) {
-            this.finalizePacket(now);
-          }
-        }
-      }
-    }
-
-    // Throttle UI telemetry callbacks to ~30fps
+    // Throttle UI FFT & telemetry callbacks to ~30fps
     if (now - this.lastTelemetryEmit >= 33) {
       this.lastTelemetryEmit = now;
+      this.analyser.getFloatFrequencyData(this.fftBuffer);
+
+      const dominantBit: 0 | 1 | null =
+        snrDb >= this.snrThresholdDb && Math.abs(bit1Db - bit0Db) >= 2.2
+          ? bit1Db > bit0Db
+            ? 1
+            : 0
+          : null;
+
       this.onTelemetry?.({
-        state: this.state,
+        state: this.demodulator.getState(),
         snrDb,
         bit0Db,
         bit1Db,
@@ -450,48 +792,11 @@ export class AcousticReceiver {
         sampleRate,
         fftSize,
         fftData: this.fftBuffer,
-        recentBits: [...this.recentBits],
-        decodedBitCount: this.decodedBits.length,
-        expectedTotalBits: this.expectedTotalBits,
-        clockDriftMs: this.clockDriftMs,
+        recentBits: this.demodulator.getRecentBits(),
+        decodedBitCount: this.demodulator.getDecodedBitCount(),
+        expectedTotalBits: this.demodulator.getExpectedTotalBits(),
+        clockDriftMs: this.demodulator.getClockDriftMs(),
       });
     }
-  }
-
-  private matchesPreamble(bits: readonly number[]): boolean {
-    if (bits.length !== 8) return false;
-    const expected = PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS;
-    for (let i = 0; i < 8; i++) {
-      if (bits[i] !== expected[i]) return false;
-    }
-    return true;
-  }
-
-  private pushRecentBit(bit: 0 | 1): void {
-    this.recentBits.push(bit);
-    if (this.recentBits.length > 64) {
-      this.recentBits.shift();
-    }
-  }
-
-  private finalizePacket(now: number): void {
-    const frameBytes = bitsToBytes(this.decodedBits);
-    const result = decodeFrame(frameBytes);
-    const avgSnr =
-      this.snrSampleCount > 0 ? this.snrAccumulator / this.snrSampleCount : 0;
-    const latencyMs = Math.max(0, Math.round(now - this.frameStartTime));
-
-    this.state = result.valid ? 'VERIFIED' : 'CRC_ERROR';
-    this.stateFlashUntil = now + 1600;
-
-    this.onPacket?.({
-      id: `pkt-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: Date.now(),
-      band: this.band,
-      speed: this.speed,
-      snrDb: Number(avgSnr.toFixed(1)),
-      latencyMs,
-      result,
-    });
   }
 }

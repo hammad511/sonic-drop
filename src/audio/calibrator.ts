@@ -59,6 +59,10 @@ export async function runHardwareCalibration(
     analyser.fftSize = PROTOCOL_CONSTANTS.FFT_SIZE;
     analyser.smoothingTimeConstant = 0.15;
     micSource.connect(analyser);
+    const silentSink = audioCtx.createGain();
+    silentSink.gain.setValueAtTime(0, audioCtx.currentTime);
+    analyser.connect(silentSink);
+    silentSink.connect(audioCtx.destination);
 
     const fft = new Float32Array(analyser.frequencyBinCount);
     const points: CalibrationPoint[] = [];

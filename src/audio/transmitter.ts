@@ -39,17 +39,25 @@ export interface TransmitOptions {
   onCycleComplete?: (cycle: number) => void;
 }
 
+/**
+ * Wake-up carrier duration in bit periods played on F0 (Bit 0) right before
+ * the 0xAB (10101011) preamble so speaker amps settle and the receiver sees
+ * a sharp 0 -> 1 rising edge at bit 0 of the preamble.
+ */
+export const WAKEUP_LEAD_BITS = 2;
+
 export function estimateTransmissionDurationMs(
   totalBits: number,
   speed: SymbolSpeedId
 ): number {
   const cfg = SYMBOL_SPEEDS[speed];
-  return Math.ceil(totalBits * cfg.bitDurationMs + 40);
+  return Math.ceil((totalBits + WAKEUP_LEAD_BITS) * cfg.bitDurationMs + 60);
 }
 
 /**
  * Plays a single encoded acoustic FSK frame using a sine-wave OscillatorNode
- * with 4ms smooth linear/cosine amplitude ramping to prevent audible speaker clicks.
+ * with 2-bit F0 speaker wake-up lead-in and 4ms smooth amplitude ramping
+ * to prevent audible speaker clicks.
  */
 export async function transmitFrameOnce(
   frame: EncodedFrame,
@@ -60,7 +68,7 @@ export async function transmitFrameOnce(
   const speedCfg = SYMBOL_SPEEDS[options.speed];
   const bitDurSec = speedCfg.bitDurationMs / 1000;
   const rampSec = PROTOCOL_CONSTANTS.RAMP_TIME_SEC;
-  const volume = Math.min(1, Math.max(0.05, options.volume ?? 0.72));
+  const volume = Math.min(1, Math.max(0.05, options.volume ?? 0.78));
 
   const ownContext = !options.audioContext;
   const audioCtx = options.audioContext ?? new AudioContext();
@@ -85,43 +93,47 @@ export async function transmitFrameOnce(
   osc.connect(gain);
   gain.connect(destination);
 
-  const leadInSec = 0.025;
-  const startTime = audioCtx.currentTime + leadInSec;
-  const totalDurSec = totalBits * bitDurSec;
+  const leadSilenceSec = 0.03;
+  const wakeupDurSec = WAKEUP_LEAD_BITS * bitDurSec;
+  const tailHoldSec = 0.03;
+
+  const oscStartTime = audioCtx.currentTime + leadSilenceSec;
+  const dataStartTime = oscStartTime + wakeupDurSec;
+  const dataEndTime = dataStartTime + totalBits * bitDurSec;
+  const oscEndTime = dataEndTime + tailHoldSec;
 
   // Initialize silent before lead-in to prevent pop
   gain.gain.setValueAtTime(0.0001, audioCtx.currentTime);
-  gain.gain.setValueAtTime(0.0001, startTime);
+  gain.gain.setValueAtTime(0.0001, oscStartTime);
 
-  // Smooth 4ms cosine-like attack envelope at frame start
-  gain.gain.linearRampToValueAtTime(volume, startTime + rampSec);
+  // Smooth 4ms attack envelope onto F0 wake-up carrier
+  gain.gain.linearRampToValueAtTime(volume, oscStartTime + rampSec);
+  osc.frequency.setValueAtTime(bandCfg.freq0, oscStartTime);
 
   // Schedule phase-continuous FSK symbols with smooth 4ms transitions
+  let prevFreq = bandCfg.freq0;
   for (let i = 0; i < totalBits; i++) {
     const bit = bits[i];
     const freq = bit === 1 ? bandCfg.freq1 : bandCfg.freq0;
-    const t = startTime + i * bitDurSec;
+    const t = dataStartTime + i * bitDurSec;
 
-    if (i === 0) {
-      osc.frequency.setValueAtTime(freq, startTime);
-    } else if (bits[i] !== bits[i - 1]) {
-      // Smooth 4ms glide across carrier shift eliminates transient clicks
-      const prevFreq = bits[i - 1] === 1 ? bandCfg.freq1 : bandCfg.freq0;
+    if (freq !== prevFreq) {
       osc.frequency.setValueAtTime(prevFreq, t);
       osc.frequency.linearRampToValueAtTime(freq, t + rampSec);
+      prevFreq = freq;
     }
   }
 
-  // Smooth 4ms release envelope at frame end
-  const endTime = startTime + totalDurSec;
-  gain.gain.setValueAtTime(volume, Math.max(startTime + rampSec, endTime - rampSec));
-  gain.gain.linearRampToValueAtTime(0.0001, endTime);
+  // Smooth 4ms release envelope after trailing hold
+  gain.gain.setValueAtTime(volume, Math.max(oscStartTime + rampSec, oscEndTime - rampSec));
+  gain.gain.linearRampToValueAtTime(0.0001, oscEndTime);
 
-  osc.start(startTime);
-  osc.stop(endTime + 0.015);
+  osc.start(oscStartTime);
+  osc.stop(oscEndTime + 0.015);
 
-  const estimatedTotalMs = totalDurSec * 1000;
-  const wallStart = performance.now() + leadInSec * 1000;
+  const estimatedTotalMs = (oscEndTime - oscStartTime) * 1000;
+  const wallDataStart = performance.now() + (leadSilenceSec + wakeupDurSec) * 1000;
+  const wallOscStart = performance.now() + leadSilenceSec * 1000;
 
   return new Promise<void>((resolve, reject) => {
     let settled = false;
@@ -167,14 +179,16 @@ export async function transmitFrameOnce(
 
     const tick = () => {
       if (settled) return;
-      const elapsedMs = Math.max(0, performance.now() - wallStart);
+      const nowWall = performance.now();
+      const elapsedTotalMs = Math.max(0, nowWall - wallOscStart);
+      const elapsedDataMs = Math.max(0, nowWall - wallDataStart);
       const bitIndex = Math.min(
         totalBits - 1,
-        Math.floor(elapsedMs / speedCfg.bitDurationMs)
+        Math.floor(elapsedDataMs / speedCfg.bitDurationMs)
       );
-      const currentBit = bits[bitIndex] ?? 0;
+      const currentBit = nowWall < wallDataStart ? 0 : (bits[bitIndex] ?? 0);
       const currentFreqHz = currentBit === 1 ? bandCfg.freq1 : bandCfg.freq0;
-      const progress = Math.min(1, elapsedMs / Math.max(1, estimatedTotalMs));
+      const progress = Math.min(1, elapsedTotalMs / Math.max(1, estimatedTotalMs));
 
       options.onProgress?.({
         bitIndex,
@@ -182,12 +196,12 @@ export async function transmitFrameOnce(
         currentBit,
         currentFreqHz,
         progress,
-        elapsedMs,
+        elapsedMs: elapsedTotalMs,
         estimatedTotalMs,
         broadcastCycle: cycleNumber,
       });
 
-      if (elapsedMs < estimatedTotalMs) {
+      if (elapsedTotalMs < estimatedTotalMs) {
         rafId = requestAnimationFrame(tick);
       }
     };

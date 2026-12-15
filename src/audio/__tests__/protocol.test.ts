@@ -11,7 +11,18 @@ import {
   repairHammingNibble,
 } from '../protocol';
 import { runFecStressSimulation } from '../loopback';
-import { PROTOCOL_CONSTANTS } from '../config';
+import {
+  CARRIER_BANDS,
+  PROTOCOL_CONSTANTS,
+  SYMBOL_SPEEDS,
+  type CarrierBandId,
+  type SymbolSpeedId,
+} from '../config';
+import {
+  FskSymbolDemodulator,
+  measureBandPowerFromPcm,
+} from '../receiver';
+import { WAKEUP_LEAD_BITS } from '../transmitter';
 import {
   AcousticCryptoError,
   decryptPayload,
@@ -219,5 +230,131 @@ describe('Smart Payload Parsers', () => {
 
     const code = parseSmartPayload('const add = (a, b) => a + b;');
     expect(code.kind).toBe('code');
+  });
+});
+
+/**
+ * Synthesizes real 48kHz CP-BFSK PCM audio with 2-bit F0 wake-up lead-in,
+ * 4ms smooth frequency ramps, and optional additive white noise, then feeds
+ * 8ms stepped windows into the real Goertzel + FskSymbolDemodulator pipeline.
+ */
+function simulateRealAcousticModem(
+  payloadText: string,
+  band: CarrierBandId,
+  speed: SymbolSpeedId,
+  noiseAmplitude = 0
+): { decodedText: string | null; valid: boolean; repairedBits: number } {
+  const sampleRate = 48000;
+  const bandCfg = CARRIER_BANDS[band];
+  const speedCfg = SYMBOL_SPEEDS[speed];
+  const bitDurSec = speedCfg.bitDurationMs / 1000;
+  const rampSec = PROTOCOL_CONSTANTS.RAMP_TIME_SEC;
+
+  const frame = encodeFrame(new TextEncoder().encode(payloadText), {
+    enableCompression: true,
+  });
+
+  const leadSilenceSec = 0.08;
+  const wakeupSec = WAKEUP_LEAD_BITS * bitDurSec;
+  const tailSec = 0.12;
+  const totalSec = leadSilenceSec + wakeupSec + frame.bits.length * bitDurSec + tailSec;
+  const totalSamples = Math.ceil(totalSec * sampleRate);
+  const pcm = new Float32Array(totalSamples);
+
+  // Deterministic PRNG for repeatable noise
+  let seed = 0x13579bdf;
+  const nextRand = () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return (seed / 0xffffffff) * 2 - 1;
+  };
+
+  let phase = 0;
+  for (let i = 0; i < totalSamples; i++) {
+    const t = i / sampleRate;
+    let sample = 0;
+
+    if (t >= leadSilenceSec && t < leadSilenceSec + wakeupSec + frame.bits.length * bitDurSec + 0.03) {
+      let freq = bandCfg.freq0;
+      const dataT = t - (leadSilenceSec + wakeupSec);
+
+      if (dataT >= 0) {
+        const bitIdx = Math.min(
+          frame.bits.length - 1,
+          Math.floor(dataT / bitDurSec)
+        );
+        const bitStart = bitIdx * bitDurSec;
+        const targetFreq = frame.bits[bitIdx] === 1 ? bandCfg.freq1 : bandCfg.freq0;
+        const prevBit = bitIdx === 0 ? 0 : frame.bits[bitIdx - 1];
+        const prevFreq = prevBit === 1 ? bandCfg.freq1 : bandCfg.freq0;
+
+        if (dataT - bitStart < rampSec && targetFreq !== prevFreq) {
+          const frac = (dataT - bitStart) / rampSec;
+          freq = prevFreq + (targetFreq - prevFreq) * frac;
+        } else {
+          freq = targetFreq;
+        }
+      }
+
+      phase += (2 * Math.PI * freq) / sampleRate;
+      sample = 0.72 * Math.sin(phase);
+    }
+
+    pcm[i] = sample + noiseAmplitude * nextRand();
+  }
+
+  let decodedText: string | null = null;
+  let valid = false;
+  let repairedBits = 0;
+
+  const demod = new FskSymbolDemodulator(
+    speedCfg.bitDurationMs,
+    8,
+    ({ result }) => {
+      valid = result.valid;
+      repairedBits = result.repairedBits;
+      if (result.valid) {
+        decodedText = new TextDecoder().decode(result.payloadBytes);
+      }
+    }
+  );
+
+  // Poll every 8ms using the most recent 512 PCM samples (identical to AcousticReceiver)
+  const stepSamples = Math.round(0.008 * sampleRate);
+  for (let end = 512; end <= totalSamples; end += stepSamples) {
+    const windowSlice = pcm.subarray(end - 512, end);
+    const nowMs = (end / sampleRate) * 1000;
+    const { bit0Db, bit1Db, snrDb } = measureBandPowerFromPcm(
+      windowSlice,
+      bandCfg.freq0,
+      bandCfg.freq1,
+      sampleRate
+    );
+    demod.pushObservation(nowMs, bit0Db, bit1Db, snrDb);
+  }
+
+  return { decodedText, valid, repairedBits };
+}
+
+describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulation', () => {
+  const testMessage = 'https://github.com/hammad511/sonic-drop';
+
+  it('decodes cleanly across all 3 carrier bands at Standard (11 bps) and Turbo (18 bps)', () => {
+    const bands: CarrierBandId[] = ['audible', 'near-ultrasonic', 'ultrasonic'];
+    const speeds: SymbolSpeedId[] = ['standard', 'turbo'];
+
+    for (const band of bands) {
+      for (const speed of speeds) {
+        const res = simulateRealAcousticModem(testMessage, band, speed, 0.05);
+        expect(res.valid, `Failed for ${band} @ ${speed}`).toBe(true);
+        expect(res.decodedText, `Wrong text for ${band} @ ${speed}`).toBe(testMessage);
+      }
+    }
+  }, 30_000);
+
+  it('decodes accurately under heavy ambient room noise via Goertzel + Hamming(7,4) FEC', () => {
+    const wifi = 'WIFI:S:AirGapLab_5G;T:WPA;P:HammingFEC2026!;;';
+    const res = simulateRealAcousticModem(wifi, 'audible', 'standard', 0.45);
+    expect(res.valid).toBe(true);
+    expect(res.decodedText).toBe(wifi);
   });
 });
