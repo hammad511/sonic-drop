@@ -232,6 +232,7 @@ export class FskSymbolDemodulator {
   private emaActive0Db = -40;
   private nextDataBitIdx = 0;
   private decodedBits: number[] = [];
+  private decodedSoftValues: number[] = [];
   private decodedConfidences: number[] = [];
   private recentBits: number[] = [];
   private expectedTotalBits = 0;
@@ -239,6 +240,14 @@ export class FskSymbolDemodulator {
   private snrCount = 0;
   private consecutiveLowSnrBits = 0;
   private clockDriftMs = 0;
+
+  // Acoustic HARQ soft-combining buffer (persists across reset() for up to 90s)
+  private harqBuffer: {
+    bitCount: number;
+    softSum: number[];
+    passes: number;
+    updatedAtMs: number;
+  } | null = null;
 
   constructor(
     bitDurMs: number,
@@ -255,8 +264,13 @@ export class FskSymbolDemodulator {
     this.bitDurMs = bitDurMs;
     this.snrThresholdDb = snrThresholdDb;
     if (speedChanged) {
+      this.harqBuffer = null;
       this.reset();
     }
+  }
+
+  public clearHarqBuffer(): void {
+    this.harqBuffer = null;
   }
 
   public setSnrThreshold(db: number): void {
@@ -276,6 +290,7 @@ export class FskSymbolDemodulator {
     this.emaActive0Db = -40;
     this.nextDataBitIdx = 0;
     this.decodedBits = [];
+    this.decodedSoftValues = [];
     this.decodedConfidences = [];
     this.expectedTotalBits = 0;
     this.snrSum = 0;
@@ -343,21 +358,20 @@ export class FskSymbolDemodulator {
     startMs: number,
     endMs: number
   ): { avg0: number; avg1: number; avgSnr: number; count: number } {
-    let sum0 = 0;
-    let sum1 = 0;
-    let snrSum = 0;
-    let count = 0;
+    const vals0: number[] = [];
+    const vals1: number[] = [];
+    const snrs: number[] = [];
 
     for (let i = this.observations.length - 1; i >= 0; i--) {
       const obs = this.observations[i];
       if (obs.t > endMs) continue;
       if (obs.t < startMs) break;
-      sum0 += obs.bit0Db;
-      sum1 += obs.bit1Db;
-      snrSum += obs.snrDb;
-      count++;
+      vals0.push(obs.bit0Db);
+      vals1.push(obs.bit1Db);
+      snrs.push(obs.snrDb);
     }
 
+    const count = vals0.length;
     if (count === 0) {
       const center = (startMs + endMs) * 0.5;
       const maxDist = this.bitDurMs * 0.45;
@@ -383,10 +397,17 @@ export class FskSymbolDemodulator {
       };
     }
 
+    // Median filter rejects impulsive clicks, coughs, and chair taps inside a bit window
+    const median = (arr: number[]): number => {
+      arr.sort((a, b) => a - b);
+      const mid = arr.length >> 1;
+      return arr.length % 2 === 1 ? arr[mid] : (arr[mid - 1] + arr[mid]) * 0.5;
+    };
+
     return {
-      avg0: sum0 / count,
-      avg1: sum1 / count,
-      avgSnr: snrSum / count,
+      avg0: median(vals0),
+      avg1: median(vals1),
+      avgSnr: median(snrs),
       count,
     };
   }
@@ -508,6 +529,9 @@ export class FskSymbolDemodulator {
       this.emaActive0Db = this.bestPreambleActive0Db;
       this.nextDataBitIdx = 0;
       this.decodedBits = [...PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS];
+      this.decodedSoftValues = PROTOCOL_CONSTANTS.SYNC_PREAMBLE_BITS.map((b) =>
+        b === 1 ? 24 : -24
+      );
       this.decodedConfidences = [24, 24, 24, 24, 24, 24, 24, 24];
       this.expectedTotalBits = 32;
       this.snrSum = totalSnr > 0 ? totalSnr : currentSnrDb * 8;
@@ -586,6 +610,7 @@ export class FskSymbolDemodulator {
       }
 
       this.decodedBits.push(bit);
+      this.decodedSoftValues.push(Math.max(-24, Math.min(24, eqSoft)));
       this.decodedConfidences.push(confidence);
       this.pushRecentBit(bit);
       this.snrSum += stats.avgSnr;
@@ -606,12 +631,30 @@ export class FskSymbolDemodulator {
         const frameBytes = bitsToBytes(this.decodedBits);
         let result = decodeFrame(frameBytes);
 
-        // Soft-decision Chase SECDED + CRC-8 recovery if hard decode missed by 1-2 faded bits
+        // 1. Soft-decision Chase SECDED + CRC-8 recovery on current pass
         if (!result.valid) {
-          const rescued = this.trySoftDecisionRescue(frameBytes);
+          const rescued = this.trySoftDecisionRescue(
+            frameBytes,
+            this.decodedConfidences
+          );
           if (rescued) {
             result = rescued;
           }
+        }
+
+        // 2. Acoustic HARQ Soft-Packet Combining with previous corrupted pass (if same length within 90s)
+        if (!result.valid) {
+          const harqRescued = this.tryHarqCombine(nowMs);
+          if (harqRescued) {
+            result = harqRescued;
+          }
+        }
+
+        // Update or clear HARQ cache
+        if (result.valid) {
+          this.harqBuffer = null;
+        } else {
+          this.saveForHarq(nowMs);
         }
 
         const avgSnrDb =
@@ -628,26 +671,80 @@ export class FskSymbolDemodulator {
     }
   }
 
+  private saveForHarq(nowMs: number): void {
+    const bitCount = this.decodedSoftValues.length;
+    if (
+      this.harqBuffer &&
+      this.harqBuffer.bitCount === bitCount &&
+      nowMs - this.harqBuffer.updatedAtMs <= 90_000 &&
+      this.harqBuffer.passes < 4
+    ) {
+      const nextSum = this.harqBuffer.softSum.map(
+        (v, idx) => v + (this.decodedSoftValues[idx] ?? 0)
+      );
+      this.harqBuffer = {
+        bitCount,
+        softSum: nextSum,
+        passes: this.harqBuffer.passes + 1,
+        updatedAtMs: nowMs,
+      };
+    } else {
+      this.harqBuffer = {
+        bitCount,
+        softSum: [...this.decodedSoftValues],
+        passes: 1,
+        updatedAtMs: nowMs,
+      };
+    }
+  }
+
+  private tryHarqCombine(nowMs: number): DecodedFrameResult | null {
+    if (
+      !this.harqBuffer ||
+      this.harqBuffer.bitCount !== this.decodedSoftValues.length ||
+      nowMs - this.harqBuffer.updatedAtMs > 90_000
+    ) {
+      return null;
+    }
+
+    const combinedSoft = this.harqBuffer.softSum.map(
+      (v, idx) => v + (this.decodedSoftValues[idx] ?? 0)
+    );
+    const combinedBits = combinedSoft.map((v) => (v >= 0 ? 1 : 0));
+    const combinedConf = combinedSoft.map((v) => Math.abs(v));
+    const combinedBytes = bitsToBytes(combinedBits);
+
+    const direct = decodeFrame(combinedBytes);
+    if (direct.valid && !direct.uncorrectableDetected) {
+      return direct;
+    }
+
+    return this.trySoftDecisionRescue(combinedBytes, combinedConf);
+  }
+
   /**
-   * Soft-decision Chase recovery:
-   * 1) For any Hamming(7,4)+SECDED nibble flagged with a 2-bit error, flips its
-   *    single lowest-confidence bit so Hamming repairs the second bit cleanly.
-   * 2) Tests single-bit flips on the lowest-confidence bits of unprotected header/CRC bytes.
-   * Accepts ONLY when CRC-8 verifies cleanly with zero remaining double-bit nibble errors.
+   * Soft-decision Chase SECDED + CRC-8 recovery:
+   * - 1 SECDED-flagged nibble: tests all 8 bit positions ordered by weakest confidence.
+   * - 2 SECDED-flagged nibbles: tests the 4x4 weakest bit pairs across both nibbles.
+   * - 3-4 SECDED-flagged nibbles: flips weakest bit in each flagged nibble.
+   * - Header/CRC fallback: tests single weak bit flips in Flags or CRC-8.
+   * Strictly verifies zero remaining SECDED double-bit errors and valid CRC-8.
    */
-  private trySoftDecisionRescue(frameBytes: Uint8Array): DecodedFrameResult | null {
+  private trySoftDecisionRescue(
+    frameBytes: Uint8Array,
+    confidences: readonly number[]
+  ): DecodedFrameResult | null {
     if (frameBytes.length < 4) return null;
     const payloadLen = frameBytes[2];
     const expectedLen = 4 + payloadLen * 2;
     if (frameBytes.length < expectedLen) return null;
 
-    // 1. Identify any nibbles flagged with SECDED doubleBitError (2 flips in 1 codeword)
-    const candidate = new Uint8Array(frameBytes.slice(0, expectedLen));
+    const base = frameBytes.slice(0, expectedLen);
     const doubleErrNibbles: { byteIdx: number; isHigh: boolean; fecByteIdx: number }[] = [];
 
     for (let i = 0; i < payloadLen; i++) {
-      const dataByte = candidate[3 + i];
-      const fecByte = candidate[3 + payloadLen + i];
+      const dataByte = base[3 + i];
+      const fecByte = base[3 + payloadLen + i];
       const hiRes = repairHammingNibble((dataByte >> 4) & 0x0f, (fecByte >> 4) & 0x0f);
       const loRes = repairHammingNibble(dataByte & 0x0f, fecByte & 0x0f);
       if (hiRes.doubleBitError) {
@@ -658,62 +755,91 @@ export class FskSymbolDemodulator {
       }
     }
 
-    // Flip the lowest-confidence bit inside each SECDED-flagged nibble (up to 4 nibbles)
-    if (doubleErrNibbles.length > 0 && doubleErrNibbles.length <= 4) {
-      let extraFlips = 0;
-      for (const nib of doubleErrNibbles) {
-        const bitIndices: number[] = [];
-        const baseBitOffset = nib.isHigh ? 0 : 4;
-        for (let b = 0; b < 4; b++) {
-          bitIndices.push(nib.byteIdx * 8 + baseBitOffset + b);
-          bitIndices.push(nib.fecByteIdx * 8 + baseBitOffset + b);
-        }
-
-        let weakestBit = bitIndices[0];
-        let minConf = Infinity;
-        for (const bitIdx of bitIndices) {
-          const conf = this.decodedConfidences[bitIdx] ?? 24;
-          if (conf < minConf) {
-            minConf = conf;
-            weakestBit = bitIdx;
-          }
-        }
-
-        const targetByte = Math.floor(weakestBit / 8);
-        const bitInByte = 7 - (weakestBit % 8);
-        candidate[targetByte] ^= 1 << bitInByte;
-        extraFlips++;
+    const getSortedNibbleBits = (nib: {
+      byteIdx: number;
+      isHigh: boolean;
+      fecByteIdx: number;
+    }): number[] => {
+      const bitIndices: number[] = [];
+      const baseBitOffset = nib.isHigh ? 0 : 4;
+      for (let b = 0; b < 4; b++) {
+        bitIndices.push(nib.byteIdx * 8 + baseBitOffset + b);
+        bitIndices.push(nib.fecByteIdx * 8 + baseBitOffset + b);
       }
+      bitIndices.sort((a, b) => (confidences[a] ?? 24) - (confidences[b] ?? 24));
+      return bitIndices;
+    };
 
-      const rescued = decodeFrame(candidate);
-      if (rescued.valid && !rescued.uncorrectableDetected) {
-        return { ...rescued, repairedBits: rescued.repairedBits + extraFlips };
-      }
-    }
-
-    // 2. If zero SECDED double-bit errors remain, check for a single faded bit in CRC-8 or Flags
-    const crcByteIdx = expectedLen - 1;
-    const unprotectedBitIndices: number[] = [];
-    for (let b = 0; b < 8; b++) {
-      unprotectedBitIndices.push(crcByteIdx * 8 + b);
-      unprotectedBitIndices.push(1 * 8 + b); // Flags byte
-    }
-    // Sort by lowest soft-decision confidence first
-    unprotectedBitIndices.sort(
-      (a, b) => (this.decodedConfidences[a] ?? 24) - (this.decodedConfidences[b] ?? 24)
-    );
-
-    // Only try the 6 lowest-confidence unprotected bits with weak confidence (< 8 dB)
-    for (const bitIdx of unprotectedBitIndices.slice(0, 6)) {
-      const conf = this.decodedConfidences[bitIdx] ?? 24;
-      if (conf > 8) continue;
-      const attempt = new Uint8Array(candidate);
+    const flipBit = (buf: Uint8Array, bitIdx: number): void => {
       const targetByte = Math.floor(bitIdx / 8);
       const bitInByte = 7 - (bitIdx % 8);
-      attempt[targetByte] ^= 1 << bitInByte;
-      const res = decodeFrame(attempt);
-      if (res.valid && !res.uncorrectableDetected) {
-        return { ...res, repairedBits: res.repairedBits + 1 };
+      buf[targetByte] ^= 1 << bitInByte;
+    };
+
+    const verifyClean = (
+      buf: Uint8Array,
+      extraFlips: number
+    ): DecodedFrameResult | null => {
+      const res = decodeFrame(buf);
+      if (res.valid && res.crcValid && !res.uncorrectableDetected) {
+        return { ...res, repairedBits: res.repairedBits + extraFlips };
+      }
+      return null;
+    };
+
+    // Case 1: Exactly 1 SECDED-flagged nibble -> exhaustive 8-bit check ordered by confidence
+    if (doubleErrNibbles.length === 1) {
+      const bits = getSortedNibbleBits(doubleErrNibbles[0]);
+      for (const bitIdx of bits) {
+        const attempt = new Uint8Array(base);
+        flipBit(attempt, bitIdx);
+        const ok = verifyClean(attempt, 1);
+        if (ok) return ok;
+      }
+    }
+
+    // Case 2: Exactly 2 SECDED-flagged nibbles -> test 4x4 weakest pairs
+    if (doubleErrNibbles.length === 2) {
+      const bitsA = getSortedNibbleBits(doubleErrNibbles[0]).slice(0, 4);
+      const bitsB = getSortedNibbleBits(doubleErrNibbles[1]).slice(0, 4);
+      for (const a of bitsA) {
+        for (const b of bitsB) {
+          const attempt = new Uint8Array(base);
+          flipBit(attempt, a);
+          flipBit(attempt, b);
+          const ok = verifyClean(attempt, 2);
+          if (ok) return ok;
+        }
+      }
+    }
+
+    // Case 3: 3-4 SECDED-flagged nibbles -> flip single weakest bit in each
+    if (doubleErrNibbles.length >= 3 && doubleErrNibbles.length <= 4) {
+      const attempt = new Uint8Array(base);
+      for (const nib of doubleErrNibbles) {
+        const weakest = getSortedNibbleBits(nib)[0];
+        flipBit(attempt, weakest);
+      }
+      const ok = verifyClean(attempt, doubleErrNibbles.length);
+      if (ok) return ok;
+    }
+
+    // Case 4: Zero SECDED double-bit errors -> single weak bit flip in CRC-8 or Flags byte
+    if (doubleErrNibbles.length === 0) {
+      const crcByteIdx = expectedLen - 1;
+      const unprotected: number[] = [];
+      for (let b = 0; b < 8; b++) {
+        unprotected.push(crcByteIdx * 8 + b);
+        unprotected.push(1 * 8 + b);
+      }
+      unprotected.sort((a, b) => (confidences[a] ?? 24) - (confidences[b] ?? 24));
+
+      for (const bitIdx of unprotected.slice(0, 8)) {
+        if ((confidences[bitIdx] ?? 24) > 12) continue;
+        const attempt = new Uint8Array(base);
+        flipBit(attempt, bitIdx);
+        const ok = verifyClean(attempt, 1);
+        if (ok) return ok;
       }
     }
 
@@ -828,6 +954,7 @@ export class AcousticReceiver {
       this.snrThresholdDb
     );
     if (bandChanged) {
+      this.demodulator.clearHarqBuffer();
       this.demodulator.reset();
     }
   }

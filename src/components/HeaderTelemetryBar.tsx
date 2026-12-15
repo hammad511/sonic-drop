@@ -114,9 +114,14 @@ export function HeaderTelemetryBar({
             role="radiogroup"
             aria-label="Symbol baud rate"
           >
-            {(['standard', 'turbo'] as const).map((speedId) => {
+            {(['robust', 'standard', 'turbo'] as const).map((speedId) => {
               const active = speed === speedId;
-              const bps = speedId === 'standard' ? '11 bps' : '18 bps';
+              const bps =
+                speedId === 'robust'
+                  ? '6 bps'
+                  : speedId === 'standard'
+                    ? '11 bps'
+                    : '18 bps';
               return (
                 <button
                   key={speedId}

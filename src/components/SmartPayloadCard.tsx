@@ -167,6 +167,11 @@ export function SmartPayloadCard({
           <p className="text-xs font-medium text-[#EF4444]">
             {record.error ?? 'Unrecoverable acoustic interference detected.'}
           </p>
+          {!record.replayBlocked && !record.crcValid && (
+            <p className="font-mono text-[10px] text-[#7C8290]">
+              HARQ Soft-Combining active — re-transmit once to merge signal energy and auto-recover, or switch to <strong className="text-[#F3F4F6]">6 bps</strong> in noisy rooms.
+            </p>
+          )}
           <p className="font-mono text-[11px] break-all text-[#7C8290]">
             RAW FRAME: {record.rawFrameHex}
           </p>

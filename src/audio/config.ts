@@ -1,6 +1,6 @@
 export type CarrierBandId = 'ultrasonic' | 'near-ultrasonic' | 'audible';
 
-export type SymbolSpeedId = 'standard' | 'turbo';
+export type SymbolSpeedId = 'robust' | 'standard' | 'turbo';
 
 export type PayloadKind = 'text' | 'url' | 'wifi' | 'code' | 'contact';
 
@@ -67,12 +67,19 @@ export const CARRIER_BANDS: Record<CarrierBandId, CarrierBandConfig> = {
 };
 
 export const SYMBOL_SPEEDS: Record<SymbolSpeedId, SymbolSpeedConfig> = {
+  robust: {
+    id: 'robust',
+    label: 'Ultra-Robust (6 bps)',
+    bps: 6,
+    bitDurationMs: 1000 / 6, // ~166.67 ms
+    description: 'Maximum immunity to loud auditoriums, echoes, and long-range fades.',
+  },
   standard: {
     id: 'standard',
     label: 'Standard (11 bps)',
     bps: 11,
     bitDurationMs: 1000 / 11, // ~90.91 ms
-    description: 'Maximum acoustic stability against multipath room echoes.',
+    description: 'Balanced acoustic stability against multipath room echoes.',
   },
   turbo: {
     id: 'turbo',

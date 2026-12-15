@@ -425,4 +425,68 @@ describe('End-to-End 48kHz PCM Acoustic CP-BFSK Modulation & Goertzel Demodulati
     expect(valid).toBe(true);
     expect(decodedText).toBe(payloadText);
   });
+
+  it('recovers packets via Acoustic HARQ Soft-Packet Combining when two passes have different burst corruptions', () => {
+    const payload = 'HARQ-AIRGAP-2026';
+    const frame = encodeFrame(new TextEncoder().encode(payload), {
+      enableCompression: false,
+    });
+    const bitDurMs = SYMBOL_SPEEDS.turbo.bitDurationMs;
+    const events: { valid: boolean; text: string | null }[] = [];
+
+    const demod = new FskSymbolDemodulator(bitDurMs, 8, ({ result }) => {
+      events.push({
+        valid: result.valid,
+        text: result.valid ? new TextDecoder().decode(result.payloadBytes) : null,
+      });
+    });
+
+    // Helper: feed one complete pass with optional corrupted bit range (simulating loud room burst!)
+    const feedPass = (startMs: number, corruptStartBit: number, corruptEndBit: number) => {
+      // 2 wake-up 0-bits
+      for (let t = 0; t < WAKEUP_LEAD_BITS * bitDurMs; t += 8) {
+        demod.pushObservation(startMs + t, -15, -60, 40);
+      }
+      const dataBase = startMs + WAKEUP_LEAD_BITS * bitDurMs;
+      for (let bitIdx = 0; bitIdx < frame.bits.length; bitIdx++) {
+        const trueBit = frame.bits[bitIdx];
+        const isCorrupted = bitIdx >= corruptStartBit && bitIdx <= corruptEndBit;
+        // Corrupted burst slightly flips sign with weak confidence (-3 dB), clean bit is strong (+25 dB)
+        const bit = isCorrupted ? (trueBit ^ 1) : trueBit;
+        const strongDb = isCorrupted ? -34 : -15;
+        const weakDb = isCorrupted ? -37 : -55;
+        const bit1Db = bit === 1 ? strongDb : weakDb;
+        const bit0Db = bit === 0 ? strongDb : weakDb;
+        const snr = isCorrupted ? 12 : 40;
+
+        for (let offset = 4; offset < bitDurMs; offset += 8) {
+          demod.pushObservation(dataBase + bitIdx * bitDurMs + offset, bit0Db, bit1Db, snr);
+        }
+      }
+      // Trailing silence so latch resets cleanly between passes
+      const endMs = dataBase + (frame.bits.length + 2) * bitDurMs;
+      for (let t = 0; t <= 1800; t += 50) {
+        demod.pushObservation(endMs + t, -80, -80, 0);
+      }
+      return endMs + 2000;
+    };
+
+    // Pass 1: 12-bit loud room clap corrupts payload bytes 3..4 (unrecoverable alone!)
+    const nextStart = feedPass(100, 24, 39);
+    expect(events.length).toBe(1);
+    expect(events[0].valid).toBe(false);
+
+    // Pass 2: 12-bit chair scrape corrupts payload bytes 7..8 (also unrecoverable alone!)
+    // HARQ combines Pass 1 + Pass 2 soft log-likelihoods -> 100% CRC-8 OK!
+    feedPass(nextStart, 56, 71);
+    expect(events.length).toBe(2);
+    expect(events[1].valid).toBe(true);
+    expect(events[1].text).toBe(payload);
+  });
+
+  it('decodes cleanly in Ultra-Robust 6 bps auditorium mode', () => {
+    const res = simulateRealAcousticModem('AUDITORIUM-OK', 'audible', 'robust', 0.55);
+    expect(res.valid).toBe(true);
+    expect(res.decodedText).toBe('AUDITORIUM-OK');
+  });
 });
